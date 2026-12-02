@@ -63,6 +63,29 @@ def instrumentation_hash():
     return digest.hexdigest()
 
 
+def verify_capture(job_dir, *, smoke):
+    artifacts = list(job_dir.glob("*/agent/artifacts"))
+    if len(artifacts) != 1:
+        raise RuntimeError("expected exactly one benchmark artifact directory")
+    artifact = artifacts[0]
+    if (artifact / "failure.json").exists():
+        raise RuntimeError("benchmark runtime failed; inspect the job artifacts")
+    capture_path = artifact / "tool-results.json"
+    capture = (
+        json.loads(capture_path.read_text(encoding="utf-8"))
+        if capture_path.exists()
+        else {}
+    )
+    if capture.get("complete") is not True:
+        raise RuntimeError("benchmark evidence capture is incomplete")
+    if smoke:
+        receipt = artifact / "smoke.json"
+        if not receipt.exists() or not json.loads(
+            receipt.read_text(encoding="utf-8")
+        ).get("passed"):
+            raise RuntimeError("native Integration connectivity has not passed")
+
+
 def build_binaries(repo, commit):
     instrumentation = instrumentation_hash()
     binary = ROOT / ".work" / "bin" / commit / instrumentation / "controlplane"
@@ -293,26 +316,8 @@ def main():
         print("Readable results: " + str(report))
         if completed.returncode:
             raise RuntimeError("Harbor did not complete; inspect this job's artifacts")
-        artifacts = list(job_dir.glob("*/agent/artifacts"))
-        if len(artifacts) != 1:
-            raise RuntimeError("expected exactly one benchmark artifact directory")
-        artifact = artifacts[0]
-        if (artifact / "failure.json").exists():
-            raise RuntimeError("benchmark runtime failed; inspect the job artifacts")
-        capture_path = artifact / "tool-results.json"
-        capture = (
-            json.loads(capture_path.read_text(encoding="utf-8"))
-            if capture_path.exists()
-            else {}
-        )
-        if capture.get("complete") is not True:
-            raise RuntimeError("benchmark evidence capture is incomplete")
+        verify_capture(job_dir, smoke=args.case == "smoke")
         if args.case == "smoke":
-            receipt = artifact / "smoke.json"
-            if not receipt.exists() or not json.loads(
-                receipt.read_text(encoding="utf-8")
-            ).get("passed"):
-                raise RuntimeError("native Integration connectivity has not passed")
             gate_path.write_text(json.dumps({"identity": identity, "job": job_name}, indent=2))
             print("Live native Integration connectivity passed; this run was not scored.")
         elif graded:

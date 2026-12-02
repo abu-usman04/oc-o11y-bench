@@ -70,10 +70,10 @@ class API:
             for name, value in response.getheaders():
                 if name.lower() == "set-cookie":
                     cookie.load(value)
-            if "__Host-oc_session" in cookie:
+            if "__Host-OC-SESSIONID" in cookie:
                 # The application issues a Secure cookie on localhost. Python's generic
                 # cookie jar rejects HTTP localhost; forward it only to this fixed origin.
-                self.cookie = "__Host-oc_session=" + cookie["__Host-oc_session"].value
+                self.cookie = "__Host-OC-SESSIONID=" + cookie["__Host-OC-SESSIONID"].value
             return json.loads(data) if data else {}
         finally:
             connection.close()

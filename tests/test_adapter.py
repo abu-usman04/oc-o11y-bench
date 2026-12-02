@@ -62,7 +62,7 @@ def application(*, status="concluded", delay=0, outcome="succeeded"):
             self.send_response(200)
             if self.path.endswith("/bootstrap"):
                 self.send_header(
-                    "Set-Cookie", "__Host-oc_session=session-secret; Path=/; Secure; HttpOnly"
+                    "Set-Cookie", "__Host-OC-SESSIONID=session-secret; Path=/; Secure; HttpOnly"
                 )
                 reply = {"bootstrapped": True}
             elif self.path.endswith("/observation"):
@@ -738,7 +738,7 @@ class AdapterTest(unittest.TestCase):
         reads = [r for r in requests if r[1].endswith("/observation")]
         self.assertEqual(len(reads), 1)
         self.assertEqual(reads[0][1], f"/api/v1/tool-runs/{TOOL_RUN_ID}/observation")
-        self.assertEqual(reads[0][2]["Cookie"], "__Host-oc_session=session-secret")
+        self.assertEqual(reads[0][2]["Cookie"], "__Host-OC-SESSIONID=session-secret")
         self.assertNotIn("observationText", result["runs"][0])
         submitted = next(r for r in requests if r[0] == "POST" and r[1] == "/api/v1/investigations")
         self.assertTrue(submitted[2]["Idempotency-Key"])
@@ -752,7 +752,7 @@ class AdapterTest(unittest.TestCase):
                 "windowUntil": "2026-10-28T10:00:00Z",
             },
         )
-        self.assertEqual(submitted[2]["Cookie"], "__Host-oc_session=session-secret")
+        self.assertEqual(submitted[2]["Cookie"], "__Host-OC-SESSIONID=session-secret")
         self.assertEqual(submitted[2]["Origin"], api.base_url)
         exported = trajectory("What overall share returned 5xx?", result, "test/model")
         self.assertEqual(exported["final_metrics"]["total_prompt_tokens"], 120)

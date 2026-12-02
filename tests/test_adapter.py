@@ -12,7 +12,7 @@ OTHER_TOOL_RUN_ID = "c9285db1-f69f-431c-bb9b-ba6305918c5a"
 
 
 @contextmanager
-def application(*, status="concluded", delay=0, outcome="succeeded"):
+def application(*, status="concluded", delay=0, outcome="succeeded", cancellation_conflict=False):
     requests = []
     conclusion = {
         "id": "investigation-1",
@@ -59,7 +59,8 @@ def application(*, status="concluded", delay=0, outcome="succeeded"):
             requests.append((self.command, self.path, dict(self.headers), body))
             if self.command == "GET":
                 time.sleep(delay)
-            self.send_response(200)
+            cancelling = self.command == "POST" and self.path.endswith("/cancel")
+            self.send_response(409 if cancelling and cancellation_conflict else 200)
             if self.path.endswith("/bootstrap"):
                 self.send_header(
                     "Set-Cookie", "__Host-OC-SESSIONID=session-secret; Path=/; Secure; HttpOnly"
@@ -151,6 +152,24 @@ class AdapterTest(unittest.TestCase):
             json.loads(trajectory("Question", result, "model")["steps"][-1]["message"])[
                 "adapterTimedOut"
             ]
+        )
+
+    def test_timeout_collects_the_committed_result_when_cancellation_conflicts(self):
+        with application(cancellation_conflict=True) as (api, requests):
+            result = investigate(
+                api, "Question", "2026-10-28T09:00:00Z", "2026-10-28T10:00:00Z", timeout=0
+            )
+        self.assertTrue(result["adapterTimedOut"])
+        self.assertEqual(result["id"], "investigation-1")
+        self.assertEqual(result["executionId"], "execution-1")
+        self.assertEqual(result["status"], "concluded")
+        self.assertEqual(
+            [(method, path) for method, path, *_ in requests],
+            [
+                ("POST", "/api/v1/investigations"),
+                ("POST", "/api/v1/investigations/investigation-1/cancel"),
+                ("GET", "/api/v1/investigations/investigation-1"),
+            ],
         )
 
     def test_prepared_case_keeps_upstream_question_and_grader(self):

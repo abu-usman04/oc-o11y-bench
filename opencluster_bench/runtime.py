@@ -34,6 +34,12 @@ def write_artifact(root, name, value, known_secrets=()):
     path.write_text(text, encoding="utf-8")
 
 
+class APIError(RuntimeError):
+    def __init__(self, method, path, status):
+        self.status = status
+        super().__init__(f"application {method} {path}: HTTP {status}")
+
+
 class API:
     def __init__(self, base_url="http://localhost:8081"):
         address = urlsplit(base_url)
@@ -65,7 +71,7 @@ class API:
             if len(data) > MAX_RESPONSE_BYTES:
                 raise RuntimeError("application response exceeded the adapter limit")
             if not 200 <= response.status < 300:
-                raise RuntimeError(f"application {method} {path}: HTTP {response.status}")
+                raise APIError(method, path, response.status)
             cookie = SimpleCookie()
             for name, value in response.getheaders():
                 if name.lower() == "set-cookie":
@@ -152,7 +158,11 @@ def investigate(api, instruction, start, end, *, timeout=540, poll_interval=1):
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            api.request("POST", path + "/cancel", {}, timeout=5)
+            try:
+                api.request("POST", path + "/cancel", {}, timeout=5)
+            except APIError as error:
+                if error.status != 409:
+                    raise
             result = api.request("GET", path, timeout=5)
             result["adapterTimedOut"] = True
             return collected(result)

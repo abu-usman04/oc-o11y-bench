@@ -442,7 +442,6 @@ def main():
                     and not item["result"].get("adapterTimedOut")
                     for item in results
                 )
-                write_json("smoke.json", {"passed": passed, "checks": checks, "results": results})
                 instruction = questions[-1]
                 exit_code = 0 if passed else 1
             else:
@@ -466,6 +465,10 @@ def main():
             write_json("retained-observations.json", retained)
             captured = collect_results(private / "capture.jsonl", completed, verified, retained)
             write_json("tool-results.json", captured)
+            if smoke:
+                passed = passed and captured["complete"]
+                write_json("smoke.json", {"passed": passed, "checks": checks, "results": results})
+                exit_code = 0 if passed else 1
             artifact_path(output, "capture.jsonl").write_text(
                 redacted_log(
                     private / "capture.jsonl", known_secrets, limit=8 * 1024 * 1024 + 131072

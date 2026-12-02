@@ -62,8 +62,7 @@ It opens Investigations with an explicit window and retains the Investigation ID
 New runs retrieve retained observations by Tool Run UUID and export them in `retained-observations.json`.
 `tool-results.json` records the exact bounded Tool results submitted to the native model. A successful Tool's
 prepared observation matches its retained observation. A failed Tool's model-facing error and retained failure
-share a UUID and can have different text. Concurrent source requests that cannot be matched uniquely are marked
-ambiguous. Source limits and model clipping are reported separately.
+share a UUID and can have different text. Indistinguishable source requests from overlapping Tool Runs are marked ambiguous. Source limits and model clipping are reported separately.
 
 Provider call timing and usage are captured whenever available, including auxiliary calls. The public Investigation
 result is timed when the adapter polls the committed Conclusion. Public incremental text is tested with Chat.

@@ -10,12 +10,14 @@ def _time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
-def _matches(request, retained_text, run, integration):
+def _run_interval(run):
     try:
-        if not _time(run["startedAt"]) <= _time(request["startedAt"]) <= _time(run["finishedAt"]):
-            return False
-    except KeyError, TypeError, ValueError:
-        return False
+        return _time(run["startedAt"]), _time(run["finishedAt"])
+    except KeyError, AttributeError, TypeError, ValueError:
+        return None
+
+
+def _matches_source(request, retained_text, run, integration):
     address = urlsplit(integration.get("configuration", {}).get("url", ""))
     if request["origin"] != address.scheme + "://" + address.netloc:
         return False
@@ -129,20 +131,42 @@ def collect_results(capture_path, results, integrations, retained):
                     continue
                 observations[run_id] = {**record, "investigationId": investigation, "requests": []}
 
+    intervals = {
+        run_id: interval
+        for run_id, (_, run) in runs.items()
+        if (interval := _run_interval(run)) is not None
+    }
     candidates = {}
     ambiguous_ids = set()
     for index, request in enumerate(requests):
         if request.get("parameterError"):
             errors.append(request["parameterError"])
             continue
-        candidates[index] = [
-            run_id
+        try:
+            started_at = _time(request["startedAt"])
+        except KeyError, AttributeError, TypeError, ValueError:
+            errors.append("Source request has no valid start time.")
+            continue
+        matching_intervals = {
+            run_id: intervals[run_id]
             for run_id, (_, run) in runs.items()
-            if _matches(
+            if run_id in intervals
+            and _matches_source(
                 request,
                 (retained_by_id.get(run_id) or {}).get("observationText") or "",
                 run,
                 installations.get(run.get("integrationId"), {}),
+            )
+        }
+        active = [
+            (start, end) for start, end in matching_intervals.values() if start <= started_at <= end
+        ]
+        # Indistinguishable concurrent runs cannot use arrival times as identity.
+        candidates[index] = [
+            run_id
+            for run_id, (start, end) in matching_intervals.items()
+            if any(
+                start <= active_end and active_start <= end for active_start, active_end in active
             )
         ]
         if len(candidates[index]) > 1:
@@ -196,7 +220,8 @@ def collect_results(capture_path, results, integrations, retained):
         "provenance": (
             "Bounded model-facing Tool results reconciled with retained observations "
             "by Tool Run UUID. "
-            "Source candidates use Integration, parameters and the durable Tool Run time interval. "
+            "Source candidates use Integration and parameters. Overlapping indistinguishable "
+            "Tool Runs are ambiguous. "
             "Model call timings and available usage cover all observed calls."
         ),
         "toolResults": [observations[run_id] for run_id in runs if run_id in observations],

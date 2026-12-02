@@ -497,6 +497,21 @@ class AdapterTest(unittest.TestCase):
                 self.assertEqual(entry["requests"], [])
                 self.assertEqual(entry["retainedObservationStatus"], "matched")
 
+            # The runs still overlap even when each request starts outside their shared interval.
+            # Arrival time cannot serve as an identity for either identical request.
+            runs[0]["finishedAt"] = "2026-10-28T10:00:02.0Z"
+            runs[1]["finishedAt"] = "2026-10-28T10:00:02.1Z"
+            records[-2]["startedAt"] = "2026-10-28T10:00:01.05Z"
+            records[-1]["startedAt"] = "2026-10-28T10:00:02.05Z"
+            records[-1]["headersAt"] = "2026-10-28T10:00:02.06Z"
+            capture.write_text("\n".join(json.dumps(record) for record in reversed(records)))
+            ambiguous = collect_results(capture, results, integrations, retained)
+            self.assertFalse(ambiguous["complete"])
+            self.assertEqual(len(ambiguous["unmatchedRequests"]), 2)
+            self.assertTrue(
+                all(entry["requestStatus"] == "ambiguous" for entry in ambiguous["toolResults"])
+            )
+
             runs[1]["arguments"] = {**arguments, "direction": "backward"}
             records[-1]["parameters"] = {**records[-1]["parameters"], "direction": ["backward"]}
             capture.write_text("\n".join(json.dumps(record) for record in reversed(records)))

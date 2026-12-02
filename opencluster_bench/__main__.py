@@ -198,6 +198,7 @@ def main():
         "migrationSHA256": hashlib.sha256(migration.read_bytes()).hexdigest(),
         "instrumentationSHA256": instrumentation_hash(),
         "benchmarkCommit": BENCH_COMMIT,
+        "adapterCommit": git_value(ROOT, "rev-parse", "HEAD"),
         "provider": provider,
         "model": name,
     }
@@ -242,7 +243,6 @@ def main():
         "concurrentTrials": 1,
         "harborVersion": "0.24.0",
         "gradingEnabled": graded,
-        "adapterCommit": git_value(ROOT, "rev-parse", "HEAD"),
         "measurementKind": "live-source-smoke"
         if args.case == "smoke"
         else ("live-scored" if graded else "live-ungraded"),
@@ -293,11 +293,25 @@ def main():
         print("Readable results: " + str(report))
         if completed.returncode:
             raise RuntimeError("Harbor did not complete; inspect this job's artifacts")
+        artifacts = list(job_dir.glob("*/agent/artifacts"))
+        if len(artifacts) != 1:
+            raise RuntimeError("expected exactly one benchmark artifact directory")
+        artifact = artifacts[0]
+        if (artifact / "failure.json").exists():
+            raise RuntimeError("benchmark runtime failed; inspect the job artifacts")
+        capture_path = artifact / "tool-results.json"
+        capture = (
+            json.loads(capture_path.read_text(encoding="utf-8"))
+            if capture_path.exists()
+            else {}
+        )
+        if capture.get("complete") is not True:
+            raise RuntimeError("benchmark evidence capture is incomplete")
         if args.case == "smoke":
-            receipts = list(job_dir.glob("*/agent/artifacts/smoke.json"))
-            if len(receipts) != 1 or not json.loads(receipts[0].read_text(encoding="utf-8")).get(
-                "passed"
-            ):
+            receipt = artifact / "smoke.json"
+            if not receipt.exists() or not json.loads(
+                receipt.read_text(encoding="utf-8")
+            ).get("passed"):
                 raise RuntimeError("native Integration connectivity has not passed")
             gate_path.write_text(json.dumps({"identity": identity, "job": job_name}, indent=2))
             print("Live native Integration connectivity passed; this run was not scored.")

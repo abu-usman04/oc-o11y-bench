@@ -717,6 +717,33 @@ class AdapterTest(unittest.TestCase):
                         main()
                     configure.assert_not_called()
 
+    def test_benchmark_capture_gate_rejects_incomplete_evidence_and_failure(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from opencluster_bench.__main__ import verify_capture
+
+        with TemporaryDirectory() as directory:
+            job = Path(directory)
+            artifacts = job / "trial" / "agent" / "artifacts"
+            artifacts.mkdir(parents=True)
+            (artifacts / "smoke.json").write_text(json.dumps({"passed": True}))
+            (artifacts / "tool-results.json").write_text(
+                json.dumps({"complete": False, "errors": ["ambiguous evidence"]})
+            )
+            with self.assertRaisesRegex(RuntimeError, "evidence capture is incomplete"):
+                verify_capture(job, smoke=True)
+            with self.assertRaisesRegex(RuntimeError, "evidence capture is incomplete"):
+                verify_capture(job, smoke=False)
+
+            (artifacts / "tool-results.json").write_text(json.dumps({"complete": True}))
+            (artifacts / "failure.json").write_text(json.dumps({"error": "capture failed"}))
+            with self.assertRaisesRegex(RuntimeError, "benchmark runtime failed"):
+                verify_capture(job, smoke=True)
+
+            (artifacts / "failure.json").unlink()
+            verify_capture(job, smoke=True)
+
     def test_no_grade_cli_does_not_require_a_judge_key(self):
         import subprocess
         import sys

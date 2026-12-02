@@ -4,175 +4,250 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/open-cluster/oc-control-plane/internal/integrations"
-	"github.com/open-cluster/oc-control-plane/internal/investigation/agent"
-	"github.com/open-cluster/oc-control-plane/internal/investigation/agent/openrouter"
-	"go.opentelemetry.io/otel/trace"
+	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/message"
+	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/model"
+
+	"github.com/open-cluster/oc-control-plane/internal/ai"
+	"github.com/open-cluster/oc-control-plane/internal/config"
 )
 
-func TestRecorderUsesRealSDKAndRetainsOnlyScopedToolEvidence(t *testing.T) {
-	const observation = "[run 1] prometheus_query {}\nCONTENT: {\"series\":[{\"value\":\"0.02\"}]}"
-	var providerToolMessages int
-	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestRecorderForwardsTheNativeStreamBeforeTerminalFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	native := &streamFixture{chunks: make(chan model.ChatResponse)}
+	var output bytes.Buffer
+	capture := newRecorder(&output, nil)
+	capture.next = native
+	wrapped := capture
+
+	stream, err := wrapped.ChatStream(ctx, nil, model.WithMaxTokens(42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	native.chunks <- model.ChatResponse{
+		ID: "provider-reply",
+		Content: []message.ContentBlock{
+			message.ThinkingBlock{Type: "thinking", Thinking: "private-reasoning"},
+			message.TextBlock{Type: "text", Text: "First public delta"},
+		},
+	}
+	select {
+	case first := <-stream:
+		if first.IsLast || first.GetTextContent() != "First public delta" || native.maxTokens != 42 {
+			t.Fatalf("first chunk or options changed: %+v", first)
+		}
+	case <-ctx.Done():
+		t.Fatal("the recorder withheld the first chunk until stream completion")
+	}
+	failure := errors.New("private terminal error")
+	native.chunks <- model.ChatResponse{Error: failure, Usage: &model.ChatUsage{InputTokens: 20}}
+	close(native.chunks)
+	if final := <-stream; final.Error != failure || final.Usage == nil || final.Usage.InputTokens != 20 {
+		t.Fatalf("terminal error or usage changed: %+v", final)
+	}
+	if _, ok := <-stream; ok {
+		t.Fatal("recorder did not close the completed stream")
+	}
+	if wrapped.Unwrap() != native || wrapped.CountTokens(nil, nil) != 123 ||
+		model.ResolveContextSize(wrapped, 1) != 2345 || len(wrapped.DisableThinkingOptions()) != 1 {
+		t.Fatal("native model capabilities changed")
+	}
+	var record struct {
+		FirstTextMs *float64         `json:"firstTextMs"`
+		FinishedMs  float64          `json:"finishedMs"`
+		Outcome     string           `json:"outcome"`
+		Usage       *model.ChatUsage `json:"usage"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.FirstTextMs == nil || *record.FirstTextMs > record.FinishedMs ||
+		record.Outcome != "failed" || record.Usage == nil || record.Usage.InputTokens != 20 {
+		t.Fatalf("missing call timing, outcome or usage: %s", output.String())
+	}
+	for _, private := range []string{"private-reasoning", "private terminal error", "First public delta"} {
+		if strings.Contains(output.String(), private) {
+			t.Fatalf("model text was captured: %s", private)
+		}
+	}
+}
+
+func TestRecorderCancellationClosesAnUnreadStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	native := &streamFixture{chunks: make(chan model.ChatResponse)}
+	capture := newRecorder(io.Discard, nil)
+	capture.next = native
+	stream, err := (capture).ChatStream(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native.chunks <- model.ChatResponse{Content: []message.ContentBlock{message.TextBlock{Type: "text", Text: "partial"}}}
+	cancel()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-stream:
+			if !ok {
+				return
+			}
+		case <-timer.C:
+			t.Fatal("recorder did not close its stream on cancellation")
+		}
+	}
+}
+
+func TestRecorderUsesProductionModelAndRetainsScopedToolResults(t *testing.T) {
+	const id = "6c13cac9-6ca6-4dde-bc54-c8a22186d591"
+	const observation = "[Tool Run " + id + "] prometheus_query {}\nCONTENT: {\"value\":\"0.02\"}\n"
+	const failureID = "c9285db1-f69f-431c-bb9b-ba6305918c5a"
+	const failure = "The Integration Tool did not complete (Tool Run " + failureID + ")"
+	const secret = "model-secret"
+	const query = "count(errors[60m])"
+	wire := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/v1/query" {
-			body, _ := io.ReadAll(r.Body)
-			if r.Method != http.MethodPost || string(body) != "query=test%5B60m%5D" {
-				t.Errorf("request changed: %s %s", r.Method, body)
+			if err := r.ParseForm(); err != nil || r.Form.Get("query") != query {
+				t.Error("source query changed")
 			}
 			_, _ = io.WriteString(w, `{"status":"success","data":{"value":"0.02"}}`)
 			return
 		}
 		var request struct {
-			Messages []struct{ Role, Content string }
+			Messages []struct {
+				Role, Content string
+			}
+			Provider struct {
+				ZDR            bool
+				DataCollection string `json:"data_collection"`
+			}
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
 		}
-		hasResult := false
-		for _, message := range request.Messages {
-			if message.Role == "tool" {
-				hasResult = true
-				providerToolMessages++
-				if message.Content != observation {
-					t.Error("Tool observation changed before SDK forwarding")
-				}
+		var toolTexts []string
+		for _, msg := range request.Messages {
+			if msg.Role == "tool" {
+				toolTexts = append(toolTexts, msg.Content)
 			}
 		}
-		name, id, arguments := "prometheus_query", "read-1", `{"input":{"query":"test[60m]","mode":"instant"}}`
-		if hasResult {
-			name, id, arguments = "conclude", "done", `{}`
+		if !request.Provider.ZDR || request.Provider.DataCollection != "deny" ||
+			len(toolTexts) != 2 || toolTexts[0] != observation || toolTexts[1] != failure {
+			t.Errorf("provider policy or Tool result changed: %+v", request)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": "generation-1", "object": "chat.completion", "created": 1, "model": "z-ai/glm-5.1",
-			"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": map[string]any{
-				"role": "assistant", "tool_calls": []any{map[string]any{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": arguments}}},
-			}}},
-		})
+		_, _ = io.WriteString(w, `{"id":"generation-1","object":"chat.completion","created":1,"model":"z-ai/glm-5.1","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]}`)
 	}))
-	defer source.Close()
-	var exported bytes.Buffer
-	recorder := newRecorder(&exported, []string{source.URL})
-	provider, err := openrouter.New(agent.ModelConfig{Provider: "openrouter", Model: "z-ai/glm-5.1", Credential: agent.Secret("model-secret"), BaseURL: source.URL}, openrouter.Options{HTTPClient: &http.Client{Transport: recorder}})
+	defer wire.Close()
+
+	var output bytes.Buffer
+	capture := newRecorder(&output, []string{wire.URL}, secret)
+	native, err := ai.NewChatModel(config.Config{
+		ModelProvider: "openrouter",
+		ModelName:     "z-ai/glm-5.1",
+		ModelAPIKey:   secret,
+	}, wire.URL, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder.next = provider
-	for _, id := range []string{"11111111111111111111111111111111", "22222222222222222222222222222222"} {
-		traceID, _ := trace.TraceIDFromHex(id)
-		spanID, _ := trace.SpanIDFromHex("1111111111111111")
-		ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID}))
-		prompt := agent.Prompt{Model: "z-ai/glm-5.1", Content: []agent.Block{{Text: "PRIVATE QUESTION"}}, MaxOutputTokens: 32000,
-			Tools: []integrations.ToolDefinition{(integrations.Tool{Name: "prometheus_query"}).Definition(), agent.ConcludeDefinition()}}
-		completion, err := recorder.Complete(ctx, prompt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		values := url.Values{"query": {"test[60m]"}}
-		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, source.URL+"/api/v1/query", strings.NewReader(values.Encode()))
-		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		request.Header.Set("Authorization", "Bearer source-secret")
-		response, err := recorder.RoundTrip(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _ := io.ReadAll(response.Body)
-		response.Body.Close()
-		if !bytes.Contains(body, []byte("0.02")) {
-			t.Fatal("source response changed")
-		}
-		prompt.Turns = []agent.Turn{{Assistant: agent.AssistantTurn{Text: "PRIVATE REASONING", Calls: completion.ToolCalls}, ToolResults: []agent.ToolResultTurn{{CallID: "read-1", Content: observation}}}}
-		if _, err = recorder.Complete(ctx, prompt); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = recorder.Complete(ctx, prompt); err != nil {
+	capture.next = native
+
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		wire.URL+"/api/v1/query", strings.NewReader("query=count%28errors%5B60m%5D%29&token=source-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Authorization", "Bearer source-secret")
+	response, err := capture.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+
+	reply := message.AssistantMsg("operator", []message.ContentBlock{
+		message.ThinkingBlock{Type: "thinking", Thinking: "private-reasoning"},
+		message.ToolCallBlock{Type: "tool_call", ID: "read-ok", Name: "prometheus_query"},
+		message.ToolCallBlock{Type: "tool_call", ID: "read-fail", Name: "prometheus_query"},
+	})
+	reply.ID = "native-reply"
+	results := message.NewMsg("tools", message.RoleAssistant, []message.ContentBlock{
+		message.ToolResultBlock{Type: "tool_result", ID: "read-ok", Name: "prometheus_query", Output: observation, State: message.ToolResultSuccess},
+		message.ToolResultBlock{Type: "tool_result", ID: "read-fail", Name: "prometheus_query", Output: []message.ContentBlock{message.TextBlock{Type: "text", Text: failure}}, State: message.ToolResultError},
+	})
+	wrapped := capture
+	for range 2 {
+		if _, err := wrapped.Chat(t.Context(), []*message.Msg{reply, results}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if providerToolMessages != 4 {
-		t.Fatalf("SDK Tool messages = %d", providerToolMessages)
-	}
-	data := exported.String()
-	decoder := json.NewDecoder(&exported)
-	counts := map[string]int{}
-	for decoder.More() {
-		var record map[string]any
-		if err := decoder.Decode(&record); err != nil {
-			t.Fatal(err)
+	data := output.String()
+	for _, expected := range []string{id, failureID, "native-reply", "read-ok", "read-fail", query} {
+		if !strings.Contains(data, expected) {
+			t.Fatalf("capture missing %s: %s", expected, data)
 		}
-		counts[record["kind"].(string)]++
 	}
-	if counts["observation"] != 2 || counts["request"] != 2 {
-		t.Fatalf("capture counts: %v", counts)
+	if strings.Count(data, "\"kind\":\"observation\"") != 2 {
+		t.Fatalf("Tool results repeated across model inputs: %s", data)
 	}
-	for _, secret := range []string{"model-secret", "source-secret", "PRIVATE QUESTION", "PRIVATE REASONING", "Authorization"} {
-		if strings.Contains(data, secret) {
-			t.Fatalf("export contains forbidden data %q", secret)
+	for _, private := range []string{secret, "source-secret", "private-reasoning", "Authorization"} {
+		if strings.Contains(data, private) {
+			t.Fatalf("capture contains %s", private)
 		}
 	}
 }
 
-func TestCaptureLimitsDoNotChangeProviderInput(t *testing.T) {
-	for _, example := range []struct {
-		name        string
-		count, size int
-	}{
-		{"record", 1, maxRecordBytes}, {"total", 90, 100 * 1024},
-	} {
-		t.Run(example.name, func(t *testing.T) {
-			received := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var request struct {
-					Messages []struct{ Role, Content string }
-				}
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-					t.Error(err)
-				}
-				for _, message := range request.Messages {
-					if message.Role == "tool" {
-						received += len(message.Content)
-					}
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"id":"g","object":"chat.completion","created":1,"model":"z-ai/glm-5.1","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"done","type":"function","function":{"name":"conclude","arguments":"{}"}}]}}]}`)
-			}))
-			defer server.Close()
-			var output bytes.Buffer
-			capture := newRecorder(&output, nil)
-			provider, err := openrouter.New(agent.ModelConfig{Provider: "openrouter", Model: "z-ai/glm-5.1", Credential: agent.Secret("key"), BaseURL: server.URL}, openrouter.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			capture.next = provider
-			prompt := agent.Prompt{Model: "z-ai/glm-5.1", MaxOutputTokens: 32000, Tools: []integrations.ToolDefinition{agent.ConcludeDefinition()}}
-			turn := agent.Turn{}
-			expected := 0
-			for i := 0; i < example.count; i++ {
-				content := fmt.Sprintf("[run %d] prometheus_query {}\nCONTENT: ", i+1) + strings.Repeat("x", example.size)
-				expected += len(content)
-				turn.ToolResults = append(turn.ToolResults, agent.ToolResultTurn{CallID: fmt.Sprint(i), Content: content})
-			}
-			prompt.Turns = []agent.Turn{turn}
-			if _, err = capture.Complete(context.Background(), prompt); err != nil {
-				t.Fatal(err)
-			}
-			if received != expected {
-				t.Fatalf("provider input changed: got %d bytes, want %d", received, expected)
-			}
-			if !strings.Contains(output.String(), `"kind":"capture_error"`) {
-				t.Fatal("capture overflow was not explicit")
-			}
-			if output.Len() > maxCaptureBytes+maxRecordBytes {
-				t.Fatal("capture exceeded its total bound")
-			}
-		})
+func TestCaptureLimitDoesNotChangeProviderInput(t *testing.T) {
+	var output bytes.Buffer
+	capture := newRecorder(&output, nil)
+	native := &streamFixture{}
+	capture.next = native
+	text := "[Tool Run 6c13cac9-6ca6-4dde-bc54-c8a22186d591] prometheus_query {}\n" +
+		strings.Repeat("x", maxRecordBytes)
+	msg := message.NewMsg("tools", message.RoleAssistant, []message.ContentBlock{
+		message.ToolResultBlock{Type: "tool_result", ID: "bounded", Output: text, State: message.ToolResultSuccess},
+	})
+	if _, err := (capture).Chat(t.Context(), []*message.Msg{msg}); err != nil {
+		t.Fatal(err)
 	}
+	if native.history[0] != msg || !strings.Contains(output.String(), "\"kind\":\"capture_error\"") ||
+		output.Len() > maxRecordBytes {
+		t.Fatal("capture limit changed the provider input or was not reported")
+	}
+}
+
+type streamFixture struct {
+	chunks    chan model.ChatResponse
+	maxTokens int
+	history   []*message.Msg
+}
+
+func (m *streamFixture) Chat(_ context.Context, history []*message.Msg, _ ...model.CallOption) (*model.ChatResponse, error) {
+	m.history = history
+	return &model.ChatResponse{}, nil
+}
+
+func (m *streamFixture) ChatStream(_ context.Context, _ []*message.Msg, options ...model.CallOption) (<-chan model.ChatResponse, error) {
+	var calls model.CallOptions
+	for _, option := range options {
+		option(&calls)
+	}
+	if calls.MaxTokens != nil {
+		m.maxTokens = *calls.MaxTokens
+	}
+	return m.chunks, nil
+}
+
+func (*streamFixture) CountTokens([]*message.Msg, []model.ToolSchema) int { return 123 }
+func (*streamFixture) ContextSize() int                                   { return 2345 }
+func (*streamFixture) DisableThinkingOptions() []model.CallOption {
+	return []model.CallOption{model.WithThinkingDisabled()}
 }

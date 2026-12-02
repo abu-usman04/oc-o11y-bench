@@ -46,14 +46,15 @@ class API:
         self.port = address.port or 80
         self.cookie = ""
 
-    def request(self, method, path, body=None, *, authorization="", timeout=20):
+    def request(self, method, path, body=None, *, idempotency_key="", timeout=20):
         headers = {"Origin": self.base_url}
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         if body is not None:
             headers["Content-Type"] = "application/json"
         if self.cookie:
             headers["Cookie"] = self.cookie
-        if authorization:
-            headers["Authorization"] = authorization
+
         connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
             connection.request(
@@ -79,11 +80,11 @@ class API:
 
     def observations(self, result):
         return [
-            self.request("GET", f"/investigations/{result['id']}/runs/{run['ordinal']}/observation")
+            self.request("GET", f"/tool-runs/{quote(run['id'], safe='')}/observation")
             for run in result.get("runs", [])
         ]
 
-    def bootstrap(self, token, password):
+    def bootstrap(self, password):
         self.request(
             "POST",
             "/auth/local/bootstrap",
@@ -92,7 +93,6 @@ class API:
                 "email": "benchmark@example.test",
                 "password": password,
             },
-            authorization="Bearer " + token,
         )
         if not self.cookie:
             raise RuntimeError("bootstrap did not issue a session")
@@ -128,54 +128,60 @@ def investigate(api, instruction, start, end, *, timeout=540, poll_interval=1):
     started = time.monotonic()
     opened = api.request(
         "POST",
-        "/conversations",
-        {
-            "subject": "Observability benchmark",
-            "message": instruction,
-            "windowFrom": start,
-            "windowUntil": end,
-        },
+        "/investigations",
+        {"question": instruction, "windowFrom": start, "windowUntil": end},
+        idempotency_key=secrets.token_hex(16),
     )
-    turn = opened.get("turn")
-    if not turn or not turn.get("investigationId"):
-        raise RuntimeError("Conversation did not open an Investigation")
-    investigation_id = turn["investigationId"]
+    if not all(opened.get(key) for key in ("id", "executionId", "eventsUrl")):
+        raise RuntimeError("Investigation admission did not return its identifiers")
+    investigation_id = quote(opened["id"], safe="")
+    path = f"/investigations/{investigation_id}"
+
+    def collected(result):
+        if result.get("id") != opened["id"]:
+            raise RuntimeError("Investigation result does not match admission")
+        result["executionId"] = opened["executionId"]
+        result["eventsUrl"] = opened["eventsUrl"]
+        elapsed = time.monotonic() - started
+        result["adapterElapsedSeconds"] = elapsed
+        if result.get("status") == "concluded" and result.get("summary"):
+            result["publicNarrativeObservedSeconds"] = elapsed
+        return result
+
     deadline = started + timeout
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            api.request("POST", f"/investigations/{investigation_id}/cancel", {}, timeout=5)
-            result = api.request("GET", f"/investigations/{investigation_id}", timeout=5)
+            api.request("POST", path + "/cancel", {}, timeout=5)
+            result = api.request("GET", path, timeout=5)
             result["adapterTimedOut"] = True
-            result["adapterElapsedSeconds"] = time.monotonic() - started
-            return result
+            return collected(result)
         try:
-            result = api.request(
-                "GET", f"/investigations/{investigation_id}", timeout=min(20, remaining)
-            )
+            result = api.request("GET", path, timeout=min(20, remaining))
         except TimeoutError:
             continue
         if result.get("status") in ("concluded", "failed", "cancelled"):
-            result["adapterElapsedSeconds"] = time.monotonic() - started
-            return result
+            return collected(result)
         time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
 
 
 def trajectory(instruction, result, model, tool_results=()):
     captured = {
-        entry["ordinal"]: entry
+        entry["toolRunId"]: entry
         for entry in tool_results
         if entry["investigationId"] == result["id"]
     }
     steps = [{"step_id": 1, "source": "user", "message": instruction}]
     for run in result.get("runs", []):
-        observation = captured.get(run["ordinal"])
-        call_id = observation["callId"] if observation else "run-" + str(run["ordinal"])
+        run_id = run["id"]
+        observation = captured.get(run_id)
+        call_id = observation.get("callId") if observation else None
+        call_id = call_id or run_id
         recorded = {key: value for key, value in run.items() if key != "arguments"}
         recorded["contentAvailability"] = (
             "Prepared observation is retrieved separately through the authorized run endpoint."
             if "modelClipped" in run
-            else "Full Tool-result content is not persisted in this legacy record."
+            else "Model-facing Tool result was not captured."
         )
         steps.append(
             {
@@ -208,7 +214,11 @@ def trajectory(instruction, result, model, tool_results=()):
                         }
                     ]
                 },
-                "extra": {"reconstructedFrom": "durable Tool Run", "ordinal": run["ordinal"]},
+                "extra": {
+                    "reconstructedFrom": "durable Tool Run",
+                    "toolRunId": run_id,
+                    "replyId": observation.get("replyId") if observation else None,
+                },
             }
         )
     conclusion_keys = (
@@ -260,7 +270,8 @@ def trajectory(instruction, result, model, tool_results=()):
                 "no private model reasoning"
             ),
             "originalModelCallIdsAvailable": bool(captured)
-            and len(captured) == len(result.get("runs", [])),
+            and len(captured) == len(result.get("runs", []))
+            and all(entry.get("callId") for entry in captured.values()),
             "elapsedSeconds": result.get("adapterElapsedSeconds"),
         },
     }
@@ -321,13 +332,14 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     with tempfile.TemporaryDirectory(prefix="opencluster-bench-") as directory:
         private = Path(directory)
-        bootstrap, password = secrets.token_urlsafe(40), secrets.token_urlsafe(40)
+        password = secrets.token_urlsafe(40)
         seal = base64.b64encode(secrets.token_bytes(32)).decode()
         postgres_password = Path("/run/secrets/postgres_password").read_text(encoding="utf-8")
         model_key = Path("/run/opencluster/model-key").read_text(encoding="utf-8")
-        known_secrets.extend([bootstrap, password, seal, postgres_password, model_key])
+        known_secrets.extend(
+            [password, seal, postgres_password, quote(postgres_password, safe=""), model_key]
+        )
         for name, value in (
-            ("bootstrap", bootstrap),
             ("seal", seal),
             (
                 "dsn",
@@ -345,7 +357,6 @@ def main():
                 "OC_SERVER_ADDRESS": "127.0.0.1:8081",
                 "OC_PUBLIC_URL": "http://localhost:8081",
                 "OC_DATABASE_DSN_FILE": str(private / "dsn"),
-                "OC_BOOTSTRAP_TOKEN_FILE": str(private / "bootstrap"),
                 "OC_ENCRYPTION_KEY_FILE": str(private / "seal"),
                 "OC_AI_API_KEY_FILE": "/run/opencluster/model-key",
                 "OC_AI_PROVIDER": os.environ["OC_BENCH_PROVIDER"],
@@ -358,6 +369,14 @@ def main():
         log_path = private / "backend.log"
         try:
             with log_path.open("wb") as log:
+                subprocess.run(
+                    ["/app/migration"],
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=60,
+                    check=True,
+                )
                 process = subprocess.Popen(
                     ["/app/controlplane"], env=env, stdout=log, stderr=subprocess.STDOUT
                 )
@@ -379,7 +398,8 @@ def main():
                     raise TimeoutError("OpenCluster readiness timed out")
                 time.sleep(0.2)
             api = API()
-            api.bootstrap(bootstrap, password)
+            api.bootstrap(password)
+            known_secrets.append(api.cookie.partition("=")[2])
             verified = api.verify_integrations(
                 {
                     kind: os.environ[kind.upper() + "_URL"]
@@ -429,32 +449,12 @@ def main():
                     else 1
                 )
             write_json("investigation.json", result)
-            captured = collect_results(
-                private / "capture.jsonl",
-                log_path,
-                [item["result"] for item in results] if smoke else [result],
-                verified,
-            )
+            completed = [item["result"] for item in results] if smoke else [result]
             retained = [
-                view
-                for completed in ([item["result"] for item in results] if smoke else [result])
-                for view in api.observations(completed)
+                view for investigation in completed for view in api.observations(investigation)
             ]
             write_json("retained-observations.json", retained)
-            prepared = {
-                (view["investigationId"], view["ordinal"]): view["observationText"]
-                for view in retained
-            }
-            matches = len(prepared) == len(captured["toolResults"]) and all(
-                prepared.get((entry["investigationId"], entry["ordinal"])) == entry["content"]
-                for entry in captured["toolResults"]
-            )
-            captured["retainedObservationsMatch"] = matches
-            if not matches:
-                captured["complete"] = False
-                captured["errors"].append(
-                    "Retained observations differ from prepared provider input."
-                )
+            captured = collect_results(private / "capture.jsonl", completed, verified, retained)
             write_json("tool-results.json", captured)
             artifact_path(output, "capture.jsonl").write_text(
                 redacted_log(

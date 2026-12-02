@@ -3,7 +3,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,35 +17,50 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/message"
+	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/model"
+	"github.com/google/uuid"
+
+	"github.com/open-cluster/oc-control-plane/internal/ai"
 	"github.com/open-cluster/oc-control-plane/internal/app"
 	"github.com/open-cluster/oc-control-plane/internal/config"
-	"github.com/open-cluster/oc-control-plane/internal/investigation/agent"
-	"github.com/open-cluster/oc-control-plane/internal/investigation/agent/anthropic"
-	"github.com/open-cluster/oc-control-plane/internal/investigation/agent/openrouter"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const maxRecordBytes = 128 * 1024
 const maxCaptureBytes = 8 * 1024 * 1024
 
 type recorder struct {
-	next    agent.Completer
+	next    model.ChatModel
 	base    http.RoundTripper
 	out     io.Writer
-	sources map[string]string
-	seen    map[string]bool
-	issued  map[string]string
+	sources map[string][]string
+	redact  *strings.Replacer
 	mu      sync.Mutex
+	seen    map[[sha256.Size]byte]bool
 	written int
 	failed  bool
 }
 
-func newRecorder(out io.Writer, sources []string) *recorder {
-	r := &recorder{out: out, base: http.DefaultTransport, sources: map[string]string{}, seen: map[string]bool{}, issued: map[string]string{}}
+func newRecorder(out io.Writer, sources []string, secrets ...string) *recorder {
+	var replacements []string
+	for _, secret := range secrets {
+		if secret != "" {
+			escaped, _ := json.Marshal(secret)
+			replacements = append(replacements, string(escaped[1:len(escaped)-1]), "[redacted]")
+		}
+	}
+	r := &recorder{
+		out:     out,
+		base:    http.DefaultTransport,
+		sources: make(map[string][]string),
+		redact:  strings.NewReplacer(replacements...),
+		seen:    make(map[[sha256.Size]byte]bool),
+	}
 	for _, source := range sources {
 		parsed, err := url.Parse(source)
 		if err == nil && parsed.Host != "" && parsed.User == nil {
-			r.sources[parsed.Scheme+"://"+parsed.Host] = strings.TrimRight(parsed.Path, "/")
+			origin := parsed.Scheme + "://" + parsed.Host
+			r.sources[origin] = append(r.sources[origin], strings.TrimRight(parsed.Path, "/"))
 		}
 	}
 	return r
@@ -56,11 +73,22 @@ func (r *recorder) record(value map[string]any) {
 		return
 	}
 	encoded, err := json.Marshal(value)
-	if err != nil || len(encoded) > maxRecordBytes || r.written+len(encoded)+1 > maxCaptureBytes {
+	if err != nil || len(encoded) > maxRecordBytes {
 		r.captureError()
 		return
 	}
-	encoded = append(encoded, '\n')
+	if value["kind"] == "observation" {
+		fingerprint := sha256.Sum256(encoded)
+		if r.seen[fingerprint] {
+			return
+		}
+		r.seen[fingerprint] = true
+	}
+	encoded = append([]byte(r.redact.Replace(string(encoded))), '\n')
+	if r.written+len(encoded) > maxCaptureBytes {
+		r.captureError()
+		return
+	}
 	n, err := r.out.Write(encoded)
 	r.written += n
 	if err != nil || n != len(encoded) {
@@ -75,53 +103,224 @@ func (r *recorder) captureError() {
 	_, _ = fmt.Fprintln(os.Stderr, "benchmark capture incomplete")
 }
 
-func scope(ctx context.Context) string {
-	return trace.SpanContextFromContext(ctx).TraceID().String()
+func (r *recorder) Unwrap() model.ChatModel { return r.next }
+
+func (r *recorder) ContextSize() int { return model.ResolveContextSize(r.next, 0) }
+
+func (r *recorder) ModelName() string {
+	if named, ok := r.next.(model.ModelNamer); ok {
+		return named.ModelName()
+	}
+	return ""
 }
 
-func (r *recorder) Complete(ctx context.Context, prompt agent.Prompt) (agent.Completion, error) {
-	for i, turn := range prompt.Turns {
-		for j, result := range turn.ToolResults {
-			if !strings.HasPrefix(result.Content, "[run ") {
-				continue
-			}
-			key := fmt.Sprintf("%s/%d/%d/%s", scope(ctx), i, j, result.CallID)
-			if r.seen[key] {
-				continue
-			}
-			r.seen[key] = true
-			record := map[string]any{"kind": "observation", "traceId": scope(ctx), "callId": result.CallID,
-				"turn": i, "position": j, "content": result.Content, "isError": result.IsError,
-				"issuedAt": r.issued[scope(ctx)+"/"+result.CallID], "observedAt": time.Now().UTC().Format(time.RFC3339Nano)}
-			for _, call := range turn.Assistant.Calls {
-				if call.ID == result.CallID {
-					record["tool"] = call.Name
-					record["arguments"] = string(call.Arguments)
-					break
-				}
-			}
-			r.record(record)
+func (r *recorder) CountTokens(history []*message.Msg, tools []model.ToolSchema) int {
+	return r.next.CountTokens(history, tools)
+}
+
+func (r *recorder) DisableThinkingOptions() []model.CallOption {
+	if capable, ok := r.next.(model.ThinkingDisabler); ok {
+		return capable.DisableThinkingOptions()
+	}
+	return nil
+}
+
+func (r *recorder) Chat(
+	ctx context.Context, history []*message.Msg, options ...model.CallOption,
+) (*model.ChatResponse, error) {
+	r.recordToolResults(history)
+	started := time.Now()
+	result, err := r.next.Chat(ctx, history, options...)
+	outcome := "incomplete"
+	call := modelCall{}
+	if result != nil {
+		call.observe(*result, 0, false)
+		if result.Error != nil {
+			outcome = "failed"
+		} else {
+			outcome = "completed"
 		}
 	}
-	completion, err := r.next.Complete(ctx, prompt)
-	issued := time.Now().UTC().Format(time.RFC3339Nano)
-	for _, call := range completion.ToolCalls {
-		r.issued[scope(ctx)+"/"+call.ID] = issued
+	if err != nil {
+		outcome = "failed"
 	}
-	return completion, err
+	r.recordCall(ctx, started, time.Now(), call, false, outcome)
+	return result, err
+}
+
+func (r *recorder) ChatStream(
+	ctx context.Context, history []*message.Msg, options ...model.CallOption,
+) (<-chan model.ChatResponse, error) {
+	r.recordToolResults(history)
+	started := time.Now()
+	stream, err := r.next.ChatStream(ctx, history, options...)
+	if err != nil || stream == nil {
+		outcome := "failed"
+		if errors.Is(err, model.ErrStreamNotSupported) {
+			outcome = "unsupported"
+		}
+		r.recordCall(ctx, started, time.Now(), modelCall{}, true, outcome)
+		return stream, err
+	}
+	out := make(chan model.ChatResponse)
+	go func() {
+		defer close(out)
+		var call modelCall
+		var finished time.Time
+		outcome := "incomplete"
+		defer func() {
+			if finished.IsZero() {
+				finished = time.Now()
+			}
+			r.recordCall(ctx, started, finished, call, true, outcome)
+		}()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case chunk, ok := <-stream:
+				if !ok {
+					return
+				}
+				now := time.Now()
+				call.observe(chunk, durationMs(now.Sub(started)), true)
+				if chunk.Error != nil {
+					finished, outcome = now, "failed"
+				} else if chunk.IsLast {
+					finished, outcome = now, "completed"
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case out <- chunk:
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+type modelCall struct {
+	replyID   string
+	firstText *float64
+	usage     *model.ChatUsage
+}
+
+func (c *modelCall) observe(chunk model.ChatResponse, elapsed float64, streaming bool) {
+	if chunk.ID != "" {
+		c.replyID = chunk.ID
+	}
+	if chunk.Usage != nil {
+		c.usage = chunk.Usage
+	}
+	if streaming && c.firstText == nil {
+		for _, block := range chunk.Content {
+			if text, ok := block.(message.TextBlock); ok && text.Text != "" {
+				c.firstText = &elapsed
+				break
+			}
+		}
+	}
+}
+
+func durationMs(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+
+func (r *recorder) recordCall(
+	ctx context.Context, started, finished time.Time, call modelCall, streaming bool, outcome string,
+) {
+	if ctx.Err() != nil && outcome != "completed" && outcome != "failed" {
+		outcome = "cancelled"
+	}
+	r.record(map[string]any{
+		"kind":        "model_call",
+		"replyId":     call.replyID,
+		"startedAt":   started.UTC().Format(time.RFC3339Nano),
+		"stream":      streaming,
+		"firstTextMs": call.firstText,
+		"finishedMs":  durationMs(finished.Sub(started)),
+		"outcome":     outcome,
+		"usage":       call.usage,
+	})
+}
+
+func (r *recorder) recordToolResults(history []*message.Msg) {
+	replies := make(map[string]string)
+	for _, msg := range history {
+		if msg == nil {
+			continue
+		}
+		for _, block := range msg.Content {
+			switch typed := block.(type) {
+			case message.ToolCallBlock:
+				replies[typed.ID] = msg.ID
+			case message.ToolResultBlock:
+				text := typed.GetOutputText()
+				id := toolRunID(text, typed.State)
+				if id == "" {
+					continue
+				}
+				r.record(map[string]any{
+					"kind":      "observation",
+					"toolRunId": id,
+					"replyId":   replies[typed.ID],
+					"callId":    typed.ID,
+					"tool":      typed.Name,
+					"content":   text,
+					"isError":   typed.State == message.ToolResultError,
+				})
+			}
+		}
+	}
+}
+
+func toolRunID(text string, state message.ToolResultState) string {
+	var id string
+	switch state {
+	case message.ToolResultSuccess:
+		value, ok := strings.CutPrefix(text, "[Tool Run ")
+		if !ok {
+			return ""
+		}
+		id, _, _ = strings.Cut(value, "] ")
+	case message.ToolResultError:
+		value, ok := strings.CutPrefix(text, "The Integration Tool did not complete (Tool Run ")
+		if !ok || !strings.HasSuffix(value, ")") {
+			return ""
+		}
+		id = strings.TrimSuffix(value, ")")
+	}
+	if len(id) != 36 || uuid.Validate(id) != nil {
+		return ""
+	}
+	return id
 }
 
 func (r *recorder) RoundTrip(request *http.Request) (*http.Response, error) {
 	origin := request.URL.Scheme + "://" + request.URL.Host
-	prefix, known := r.sources[origin]
-	path := strings.TrimPrefix(request.URL.Path, prefix)
-	allowed := path == "/api/v1/query" || path == "/api/v1/query_range" || path == "/api/v1/label/__name__/values" ||
-		path == "/loki/api/v1/query_range" || path == "/api/search" || strings.HasPrefix(path, "/api/v2/traces/")
-	if !known || !allowed || (request.Method != http.MethodGet && request.Method != http.MethodPost) {
+	var allowed bool
+	for _, prefix := range r.sources[origin] {
+		path, matched := strings.CutPrefix(request.URL.Path, prefix)
+		if matched && (path == "/api/v1/query" || path == "/api/v1/query_range" ||
+			path == "/api/v1/label/__name__/values" || path == "/loki/api/v1/query_range" ||
+			path == "/api/search" || strings.HasPrefix(path, "/api/v2/traces/")) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed || (request.Method != http.MethodGet && request.Method != http.MethodPost) {
 		return r.base.RoundTrip(request)
 	}
-	parameters := request.URL.Query()
+	parameters := make(url.Values)
 	parameterError := ""
+	if len(request.URL.RawQuery) > 16384 {
+		parameterError = "request parameters exceed capture bound"
+	} else {
+		var err error
+		parameters, err = url.ParseQuery(request.URL.RawQuery)
+		if err != nil {
+			parameterError = "request parameters could not be parsed"
+		}
+	}
 	if request.Method == http.MethodPost {
 		if request.GetBody == nil {
 			parameterError = "request body copy unavailable"
@@ -149,9 +348,21 @@ func (r *recorder) RoundTrip(request *http.Request) (*http.Response, error) {
 	}
 	started := time.Now().UTC()
 	response, err := r.base.RoundTrip(request)
-	record := map[string]any{"kind": "request", "traceId": scope(request.Context()), "method": request.Method,
-		"origin": origin, "path": request.URL.Path, "parameters": parameters,
-		"startedAt": started.Format(time.RFC3339Nano), "headersAt": time.Now().UTC().Format(time.RFC3339Nano)}
+	safeParameters := make(url.Values)
+	for _, name := range []string{"query", "q", "match[]", "time", "start", "end", "limit", "direction", "step"} {
+		if values := parameters[name]; len(values) > 0 {
+			safeParameters[name] = values
+		}
+	}
+	record := map[string]any{
+		"kind":       "request",
+		"method":     request.Method,
+		"origin":     origin,
+		"path":       request.URL.Path,
+		"parameters": safeParameters,
+		"startedAt":  started.Format(time.RFC3339Nano),
+		"headersAt":  time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	if response != nil {
 		record["status"] = response.StatusCode
 	}
@@ -184,19 +395,18 @@ func start() error {
 		return fmt.Errorf("cannot open private benchmark capture")
 	}
 	defer file.Close()
-	capture := newRecorder(file, []string{os.Getenv("PROMETHEUS_URL"), os.Getenv("LOKI_URL"), os.Getenv("TEMPO_URL")})
-	http.DefaultTransport = capture
-	model := agent.ModelConfig{Provider: cfg.ModelProvider, Model: cfg.ModelName, Credential: agent.Secret(cfg.ModelAPIKey), MaxOutputTokens: cfg.ModelMaxOutputTokens}.WithDefaults()
-	switch model.Provider {
-	case openrouter.Name:
-		capture.next, err = openrouter.New(model, openrouter.Options{})
-	case anthropic.Name:
-		capture.next, err = anthropic.New(model, anthropic.Options{})
-	default:
-		return fmt.Errorf("unsupported benchmark provider")
-	}
+	capture := newRecorder(file, []string{
+		os.Getenv("PROMETHEUS_URL"),
+		os.Getenv("LOKI_URL"),
+		os.Getenv("TEMPO_URL"),
+	}, cfg.ModelAPIKey)
+	capture.next, err = ai.NewChatModel(cfg, "", 0)
 	if err != nil {
 		return err
 	}
-	return app.Run(ctx, cfg, os.Stderr, app.Options{Version: os.Getenv("OC_BENCH_COMMIT") + "+benchmark-recorder", Completer: capture})
+	http.DefaultTransport = capture
+	return app.Run(ctx, cfg, os.Stderr, app.Options{
+		Version: os.Getenv("OC_BENCH_COMMIT") + "+benchmark-recorder",
+		Model:   capture,
+	})
 }

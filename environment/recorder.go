@@ -21,7 +21,7 @@ import (
 	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/model"
 	"github.com/google/uuid"
 
-	"github.com/open-cluster/oc-control-plane/internal/ai"
+	"github.com/open-cluster/oc-control-plane/internal/agent"
 	"github.com/open-cluster/oc-control-plane/internal/app"
 	"github.com/open-cluster/oc-control-plane/internal/config"
 )
@@ -400,7 +400,7 @@ func start() error {
 		os.Getenv("LOKI_URL"),
 		os.Getenv("TEMPO_URL"),
 	}, cfg.ModelAPIKey)
-	capture.next, err = ai.NewChatModel(cfg, "", 0)
+	capture.next, err = agent.NewChatModel(cfg, "", 0)
 	if err != nil {
 		return err
 	}

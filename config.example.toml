@@ -12,6 +12,6 @@ anthropic_api_key = ""
 
 [run]
 controlplane_repo = "../oc-control-plane"
-controlplane_commit = "a41bfdd59fc611b8aa675bc2ca11344f5ee287d4"
+controlplane_commit = "94ec3a23c08d9db4b0a60a9fa94c50946da9acf0"
 # Empty picks a UTC time just before this run. Keep recorded timestamps for reproduction.
 scenario_time = ""

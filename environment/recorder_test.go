@@ -15,7 +15,7 @@ import (
 	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/message"
 	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/model"
 
-	"github.com/open-cluster/oc-control-plane/internal/ai"
+	"github.com/open-cluster/oc-control-plane/internal/agent"
 	"github.com/open-cluster/oc-control-plane/internal/config"
 )
 
@@ -150,7 +150,7 @@ func TestRecorderUsesProductionModelAndRetainsScopedToolResults(t *testing.T) {
 
 	var output bytes.Buffer
 	capture := newRecorder(&output, []string{wire.URL}, secret)
-	native, err := ai.NewChatModel(config.Config{
+	native, err := agent.NewChatModel(config.Config{
 		ModelProvider: "openrouter",
 		ModelName:     "z-ai/glm-5.1",
 		ModelAPIKey:   secret,

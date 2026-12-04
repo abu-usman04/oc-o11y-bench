@@ -406,7 +406,6 @@ func start() error {
 	}
 	http.DefaultTransport = capture
 	return app.Run(ctx, cfg, os.Stderr, app.Options{
-		Version: os.Getenv("OC_BENCH_COMMIT") + "+benchmark-recorder",
-		Model:   capture,
+		Model: capture,
 	})
 }

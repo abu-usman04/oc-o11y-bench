@@ -22,7 +22,7 @@ Edit `config.toml`:
 - `model.name`: the model ID, such as `z-ai/glm-5.1` for OpenRouter.
 - `model.api_key`: your provider key.
 - `run.controlplane_repo` and `run.controlplane_commit`: your checkout path and full
-  commit SHA. The example pins a control-plane revision with the current native AgentScope package.
+  commit SHA. The example pins the merged control-plane revision used by this adapter.
   Use that pin with the sibling clone above.
 
 The launchers install Python 3.14 and dependencies. `config.toml` stays out of Git.

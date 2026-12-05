@@ -22,7 +22,8 @@ Edit `config.toml`:
 - `model.name`: the model ID, such as `z-ai/glm-5.1` for OpenRouter.
 - `model.api_key`: your provider key.
 - `run.controlplane_repo` and `run.controlplane_commit`: your checkout path and full
-  commit SHA. The defaults work with the sibling clone above.
+  commit SHA. The example pins the merged control-plane revision used by this adapter.
+  Use that pin with the sibling clone above.
 
 The launchers install Python 3.14 and dependencies. `config.toml` stays out of Git.
 Runs and grading consume API credits.
@@ -56,8 +57,16 @@ Set `grading.anthropic_api_key` only if the grader needs a different key.
 
 Open `jobs/JOB_NAME/opencluster-result.md` for the answer, findings and Tool calls.
 The job also retains JSON observations, endpoint details, logs and grading results.
-New runs compare each authorized, retained observation with the recorder's exact prepared input
-and export `retained-observations.json`; model clipping is separate from source limits.
+The adapter applies the control-plane migration to its disposable PostgreSQL database before starting the server.
+It opens Investigations with an explicit window and retains the Investigation ID, execution ID, and events URL.
+
+New runs retrieve retained observations by Tool Run UUID and export them in `retained-observations.json`.
+`tool-results.json` records the exact bounded Tool results submitted to the native model. A successful Tool's
+prepared observation matches its retained observation. A failed Tool's model-facing error and retained failure
+share a UUID and can have different text. Indistinguishable source requests from overlapping Tool Runs are marked ambiguous. Source limits and model clipping are reported separately.
+
+Provider call timing and usage are captured whenever available, including auxiliary calls. The public Investigation
+result is timed when the adapter polls the committed Conclusion. Public incremental text is tested with Chat.
 See [recorded runs and audits](jobs/README.md) for existing analyses.
 
 Jobs are committed for analysis; keep credentials out of them.

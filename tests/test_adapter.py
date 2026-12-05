@@ -7,22 +7,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from opencluster_bench.runtime import API, investigate, trajectory
 
+TOOL_RUN_ID = "6c13cac9-6ca6-4dde-bc54-c8a22186d591"
+OTHER_TOOL_RUN_ID = "c9285db1-f69f-431c-bb9b-ba6305918c5a"
+
 
 @contextmanager
-def application(*, status="concluded", delay=0, outcome="succeeded"):
+def application(*, status="concluded", delay=0, outcome="succeeded", cancellation_conflict=False):
     requests = []
     conclusion = {
         "id": "investigation-1",
         "status": status,
         "summary": "5xx share is 2%.",
-        "conclusionStatus": "answered",
-        "findings": [{"statement": "2%", "runRefs": [1]}],
+        "conclusionStatus": "supported_explanation",
+        "findings": [{"statement": "2%", "evidenceRefs": [{"toolRunId": TOOL_RUN_ID}]}],
         "usage": {"inputTokens": 120, "outputTokens": 30},
         "createdAt": "2026-10-28T10:00:00Z",
         "concludedAt": "2026-10-28T10:00:02Z",
         "runs": [
             {
-                "ordinal": 1,
+                "id": TOOL_RUN_ID,
                 "tool": "prometheus_query",
                 "arguments": {"query": "test"},
                 "outcome": outcome,
@@ -56,20 +59,27 @@ def application(*, status="concluded", delay=0, outcome="succeeded"):
             requests.append((self.command, self.path, dict(self.headers), body))
             if self.command == "GET":
                 time.sleep(delay)
-            self.send_response(200)
+            cancelling = self.command == "POST" and self.path.endswith("/cancel")
+            self.send_response(409 if cancelling and cancellation_conflict else 200)
             if self.path.endswith("/bootstrap"):
                 self.send_header(
-                    "Set-Cookie", "__Host-oc_session=session-secret; Path=/; Secure; HttpOnly"
+                    "Set-Cookie", "__Host-OC-SESSIONID=session-secret; Path=/; Secure; HttpOnly"
                 )
                 reply = {"bootstrapped": True}
             elif self.path.endswith("/observation"):
                 reply = {
                     "investigationId": "investigation-1",
-                    "ordinal": 1,
-                    "observationText": "[run 1] prometheus_query {}\nCONTENT: 0.02",
+                    "id": TOOL_RUN_ID,
+                    "observationText": (
+                        f"[Tool Run {TOOL_RUN_ID}] prometheus_query {{}}\nCONTENT: 0.02"
+                    ),
                 }
-            elif self.path.endswith("/conversations"):
-                reply = {"id": "conversation-1", "turn": {"investigationId": "investigation-1"}}
+            elif self.command == "POST" and self.path == "/api/v1/investigations":
+                reply = {
+                    "id": "investigation-1",
+                    "executionId": "execution-1",
+                    "eventsUrl": "/api/v1/investigations/investigation-1/events",
+                }
             elif self.path == "/api/v1/integrations":
                 reply = {"integration": {"id": body["type"]}}
             elif self.path.endswith("/verify"):
@@ -103,7 +113,7 @@ def application(*, status="concluded", delay=0, outcome="succeeded"):
 class AdapterTest(unittest.TestCase):
     def test_integrations_use_normal_creation_verification_and_availability(self):
         with application() as (api, requests):
-            api.bootstrap("bootstrap-secret", "temporary strong admin password")
+            api.bootstrap("temporary strong admin password")
             verified = api.verify_integrations(
                 {
                     "prometheus": "http://stack:9090",
@@ -142,6 +152,24 @@ class AdapterTest(unittest.TestCase):
             json.loads(trajectory("Question", result, "model")["steps"][-1]["message"])[
                 "adapterTimedOut"
             ]
+        )
+
+    def test_timeout_collects_the_committed_result_when_cancellation_conflicts(self):
+        with application(cancellation_conflict=True) as (api, requests):
+            result = investigate(
+                api, "Question", "2026-10-28T09:00:00Z", "2026-10-28T10:00:00Z", timeout=0
+            )
+        self.assertTrue(result["adapterTimedOut"])
+        self.assertEqual(result["id"], "investigation-1")
+        self.assertEqual(result["executionId"], "execution-1")
+        self.assertEqual(result["status"], "concluded")
+        self.assertEqual(
+            [(method, path) for method, path, *_ in requests],
+            [
+                ("POST", "/api/v1/investigations"),
+                ("POST", "/api/v1/investigations/investigation-1/cancel"),
+                ("GET", "/api/v1/investigations/investigation-1"),
+            ],
         )
 
     def test_prepared_case_keeps_upstream_question_and_grader(self):
@@ -267,7 +295,7 @@ class AdapterTest(unittest.TestCase):
         result["runs"][0]["windowFrom"] = result["runs"][0]["windowUntil"]
         result["runs"].append(
             {
-                "ordinal": 2,
+                "id": OTHER_TOOL_RUN_ID,
                 "tool": "tempo_get_trace",
                 "arguments": {"traceId": "0123"},
                 "outcome": "failed",
@@ -281,10 +309,11 @@ class AdapterTest(unittest.TestCase):
             "toolResults": [
                 {
                     "investigationId": "investigation-1",
-                    "ordinal": 1,
+                    "toolRunId": TOOL_RUN_ID,
                     "callId": "real-call-1",
                     "content": (
-                        '[run 1] prometheus_query {}\nCONTENT: {"series":[{"value":"0.02"}]}'
+                        f"[Tool Run {TOOL_RUN_ID}] prometheus_query {{}}\n"
+                        'CONTENT: {"series":[{"value":"0.02"}]}'
                     ),
                     "requests": [
                         {
@@ -329,7 +358,7 @@ class AdapterTest(unittest.TestCase):
             "5xx share is 2%.",
             "Findings",
             "Tool attempts",
-            "Read budget",
+            "Evidence references",
             "No trace ID was included in the Agent answer",
             "/api/v1/investigations/investigation-1",
             "POST /api/v1/query",
@@ -342,175 +371,159 @@ class AdapterTest(unittest.TestCase):
             "30",
         ):
             self.assertIn(expected, report)
-        self.assertIn("#run-investigation-1-1", report)
+        self.assertIn(f"#run-investigation-1-{TOOL_RUN_ID}", report)
+        self.assertIn(f"/api/v1/tool-runs/{TOOL_RUN_ID}/observation", report)
         self.assertLess(report.index("## Answer"), report.index("## Independent checks"))
         self.assertLess(report.index("## Independent checks"), report.index("### Tool attempts"))
         self.assertNotIn('"summary": "5xx share', report)
         self.assertNotIn("Full Tool-result content is not persisted", report)
 
-    def test_captured_observations_match_investigation_source_parameters_and_time(self):
+    def test_uuid_reconciles_failed_model_text_without_claiming_retained_equality(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
         from opencluster_bench.evidence import collect_results
 
-        trace = "1" * 32
-        other = "2" * 32
         run = {
-            "ordinal": 1,
+            "id": TOOL_RUN_ID,
             "tool": "prometheus_query",
             "integrationId": "prom-1",
             "arguments": {"query": "test", "mode": "instant"},
-            "outcome": "succeeded",
-            "windowUntil": "2026-10-28T10:00:00Z",
+            "outcome": "failed",
+            "error": "The Integration Tool did not complete",
             "startedAt": "2026-10-28T10:00:01Z",
             "finishedAt": "2026-10-28T10:00:02Z",
         }
         record = {
             "kind": "observation",
-            "traceId": trace,
-            "callId": "same-call",
-            "issuedAt": "2026-10-28T10:00:01Z",
-            "observedAt": "2026-10-28T10:00:02Z",
-            "content": (
-                '[run 1] prometheus_query {"query":"test","mode":"instant"}\nCONTENT: {"series":[]}'
-            ),
+            "toolRunId": TOOL_RUN_ID,
+            "replyId": "reply-1",
+            "callId": "native-call",
             "tool": "prometheus_query",
-            "isError": False,
+            "content": f"The Integration Tool did not complete (Tool Run {TOOL_RUN_ID})",
+            "isError": True,
         }
-        request = {
-            "kind": "request",
-            "traceId": trace,
-            "origin": "http://source:9090",
-            "method": "POST",
-            "path": "/api/v1/query",
-            "status": 200,
-            "parameters": {"query": ["test"], "time": ["1793181600"]},
-            "startedAt": "2026-10-28T10:00:01.5Z",
-            "headersAt": "2026-10-28T10:00:01.6Z",
+        retained = {
+            "id": TOOL_RUN_ID,
+            "investigationId": "investigation-1",
+            "observationText": (
+                f"[Tool Run {TOOL_RUN_ID}] prometheus_query "
+                '{"mode":"instant","query":"test"}\nFAILED: The Integration Tool did not complete\n'
+            ),
         }
-        integrations = {
-            "prometheus": {"id": "prom-1", "configuration": {"url": "http://source:9090"}}
-        }
+        result = {"id": "investigation-1", "runs": [run]}
         with TemporaryDirectory() as directory:
-            root = Path(directory)
-            capture = root / "capture.jsonl"
-            log = root / "backend.log"
-            log.write_text(
-                json.dumps({"investigation_id": "a", "trace_id": trace})
-                + "\n"
-                + json.dumps({"investigation_id": "b", "trace_id": other})
-            )
-            second = {**record, "traceId": other}
-            capture.write_text(
-                "\n".join(
-                    json.dumps(r) for r in [record, request, second, {**request, "traceId": other}]
-                )
-            )
-            data = collect_results(
-                capture,
-                log,
-                [
-                    {"id": "a", "runs": [run]},
-                    {
-                        "id": "b",
-                        "runs": [
-                            {**run, "outcome": "failed", "windowUntil": "2026-10-28T11:00:00Z"}
-                        ],
-                    },
-                ],
-                integrations,
-            )
+            path = Path(directory) / "capture.jsonl"
+            path.write_text(json.dumps(record), encoding="utf-8")
+            data = collect_results(path, [result], {}, [retained])
             self.assertTrue(data["complete"], data["errors"])
-            self.assertEqual(len(data["toolResults"]), 2)
-            first, second = data["toolResults"]
-            self.assertEqual(first["requests"][0]["path"], "/api/v1/query")
-            self.assertEqual(first["callId"], "same-call")
-            self.assertEqual(first["content"], record["content"])
-            exported = trajectory(
-                "Question", {"id": "a", "runs": [run]}, "model", data["toolResults"]
-            )
-            self.assertEqual(exported["steps"][1]["tool_calls"][0]["tool_call_id"], "same-call")
-            self.assertEqual(
-                exported["steps"][1]["observation"]["results"][0]["content"], record["content"]
-            )
+            entry = data["toolResults"][0]
+            self.assertEqual(entry["retainedObservationStatus"], "distinct_failure")
+            self.assertNotEqual(retained["observationText"], entry["content"])
+            self.assertEqual(entry["content"], record["content"])
+            exported = trajectory("Question", result, "model", data["toolResults"])
+            step = exported["steps"][1]
+            self.assertEqual(step["tool_calls"][0]["tool_call_id"], "native-call")
+            self.assertEqual(step["extra"]["replyId"], "reply-1")
+            self.assertEqual(step["observation"]["results"][0]["content"], record["content"])
+            self.assertTrue(step["observation"]["results"][0]["extra"]["is_error"])
             self.assertTrue(exported["extra"]["fullToolResultsAvailable"])
-            self.assertEqual(second["requests"][0]["traceId"], other)
-            log.write_text("")
-            missing = collect_results(capture, log, [{"id": "a", "runs": [run]}], integrations)
-            self.assertFalse(missing["complete"])
-            self.assertTrue(any("Investigation" in error for error in missing["errors"]))
 
-    def test_same_batch_reads_keep_parameters_and_nonexecuted_attempts_separate(self):
+    def test_concurrent_identical_requests_are_reported_as_ambiguous(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
         from opencluster_bench.evidence import collect_results
 
-        trace = "3" * 32
-        first = {"query": '{job="orders"}', "limit": 10, "direction": "forward"}
-        second = {"query": '{job="orders"}', "limit": 20, "direction": "backward"}
-        runs = [
-            {
-                "ordinal": i,
-                "tool": "loki_query_logs",
-                "integrationId": "loki-1",
-                "arguments": arguments,
-                "outcome": "succeeded",
-            }
-            for i, arguments in enumerate([first, second, first], 1)
-        ]
-        runs[2].update(outcome="failed", error="not executed: identical to run 1 in this batch")
-        records = [
-            {
-                "kind": "observation",
-                "traceId": trace,
-                "callId": f"call-{run['ordinal']}",
-                "issuedAt": "2026-10-28T10:00:01Z",
-                "observedAt": "2026-10-28T10:00:02Z",
-                "content": f"[run {run['ordinal']}] loki_query_logs "
-                + json.dumps(run["arguments"])
-                + "\nCONTENT: {}",
-                "isError": run["outcome"] != "succeeded",
-            }
-            for run in runs
-        ]
-        for arguments in [first, second]:
+        arguments = {"query": '{job="orders"}', "limit": 10, "direction": "forward"}
+        runs, records, retained = [], [], []
+        for index, run_id in enumerate((TOOL_RUN_ID, OTHER_TOOL_RUN_ID)):
+            runs.append(
+                {
+                    "id": run_id,
+                    "tool": "loki_query_logs",
+                    "integrationId": "loki-1",
+                    "arguments": arguments,
+                    "outcome": "succeeded",
+                    "startedAt": f"2026-10-28T10:00:01.{index}Z",
+                    "finishedAt": f"2026-10-28T10:00:02.{1 - index}Z",
+                }
+            )
+            content = (
+                f"[Tool Run {run_id}] loki_query_logs " + json.dumps(arguments) + "\nCONTENT: {}"
+            )
+            retained.append(
+                {"id": run_id, "investigationId": "investigation", "observationText": content}
+            )
+            records.append(
+                {
+                    "kind": "observation",
+                    "toolRunId": run_id,
+                    "replyId": "reply-1",
+                    "callId": f"call-{index}",
+                    "tool": "loki_query_logs",
+                    "content": content,
+                    "isError": False,
+                }
+            )
+        for received in ("2026-10-28T10:00:01.9Z", "2026-10-28T10:00:01.7Z"):
             records.append(
                 {
                     "kind": "request",
-                    "traceId": trace,
                     "origin": "http://loki:3100",
                     "method": "GET",
                     "path": "/loki/api/v1/query_range",
                     "status": 200,
                     "startedAt": "2026-10-28T10:00:01.5Z",
-                    "headersAt": "2026-10-28T10:00:01.6Z",
+                    "headersAt": received,
                     "parameters": {
-                        "query": ['{job="orders"}'],
-                        "limit": [str(arguments["limit"])],
-                        "direction": [arguments["direction"]],
+                        "query": [arguments["query"]],
+                        "limit": ["10"],
+                        "direction": ["forward"],
                     },
                 }
             )
+        integrations = {"loki": {"id": "loki-1", "configuration": {"url": "http://loki:3100"}}}
+        results = [{"id": "investigation", "runs": runs}]
         with TemporaryDirectory() as directory:
-            root = Path(directory)
-            capture = root / "capture.jsonl"
-            log = root / "backend.log"
-            capture.write_text("\n".join(json.dumps(record) for record in records))
-            log.write_text(json.dumps({"investigation_id": "investigation", "trace_id": trace}))
-            result = collect_results(
-                capture,
-                log,
-                [{"id": "investigation", "runs": runs}],
-                {"loki": {"id": "loki-1", "configuration": {"url": "http://loki:3100"}}},
+            capture = Path(directory) / "capture.jsonl"
+            capture.write_text("\n".join(json.dumps(record) for record in reversed(records)))
+            ambiguous = collect_results(capture, results, integrations, retained)
+            self.assertFalse(ambiguous["complete"])
+            self.assertTrue(any("ambiguous" in error for error in ambiguous["errors"]))
+            self.assertEqual(len(ambiguous["unmatchedRequests"]), 2)
+            for entry in ambiguous["toolResults"]:
+                self.assertEqual(entry["requestStatus"], "ambiguous")
+                self.assertEqual(entry["requests"], [])
+                self.assertEqual(entry["retainedObservationStatus"], "matched")
+
+            # The runs still overlap even when each request starts outside their shared interval.
+            # Arrival time cannot serve as an identity for either identical request.
+            runs[0]["finishedAt"] = "2026-10-28T10:00:02.0Z"
+            runs[1]["finishedAt"] = "2026-10-28T10:00:02.1Z"
+            records[-2]["startedAt"] = "2026-10-28T10:00:01.05Z"
+            records[-1]["startedAt"] = "2026-10-28T10:00:02.05Z"
+            records[-1]["headersAt"] = "2026-10-28T10:00:02.06Z"
+            capture.write_text("\n".join(json.dumps(record) for record in reversed(records)))
+            ambiguous = collect_results(capture, results, integrations, retained)
+            self.assertFalse(ambiguous["complete"])
+            self.assertEqual(len(ambiguous["unmatchedRequests"]), 2)
+            self.assertTrue(
+                all(entry["requestStatus"] == "ambiguous" for entry in ambiguous["toolResults"])
             )
-        self.assertTrue(result["complete"], result["errors"])
-        a, b, skipped = result["toolResults"]
-        self.assertEqual(a["requests"][0]["parameters"]["direction"], ["forward"])
-        self.assertEqual(b["requests"][0]["parameters"]["limit"], ["20"])
-        self.assertEqual(skipped["requests"], [])
-        self.assertIn("[run 3]", skipped["content"])
+
+            runs[1]["arguments"] = {**arguments, "direction": "backward"}
+            records[-1]["parameters"] = {**records[-1]["parameters"], "direction": ["backward"]}
+            capture.write_text("\n".join(json.dumps(record) for record in reversed(records)))
+            unique = collect_results(capture, results, integrations, retained)
+            self.assertTrue(unique["complete"], unique["errors"])
+            self.assertEqual(
+                [
+                    entry["requests"][0]["parameters"]["direction"]
+                    for entry in unique["toolResults"]
+                ],
+                [["forward"], ["backward"]],
+            )
 
     def test_failed_investigation_report_exposes_the_actual_failure(self):
         from pathlib import Path
@@ -549,7 +562,7 @@ class AdapterTest(unittest.TestCase):
         result["runs"][0].update(modelClipped=True, durationMs=1.25)
         result["runs"].append(
             {
-                "ordinal": 2,
+                "id": OTHER_TOOL_RUN_ID,
                 "tool": "tempo_get_trace",
                 "outcome": "succeeded",
                 "arguments": {"traceId": trace_id},
@@ -560,14 +573,17 @@ class AdapterTest(unittest.TestCase):
             "toolResults": [
                 {
                     "investigationId": "investigation-1",
-                    "ordinal": 1,
-                    "content": ('[run 1] prometheus_query {}\nCONTENT: {"names":["retained"]}'),
+                    "toolRunId": TOOL_RUN_ID,
+                    "content": (
+                        f"[Tool Run {TOOL_RUN_ID}] prometheus_query {{}}\n"
+                        'CONTENT: {"names":["retained"]}'
+                    ),
                     "requests": [],
                 },
                 {
                     "investigationId": "investigation-1",
-                    "ordinal": 2,
-                    "content": "[run 2] tempo_get_trace {}\nCONTENT: "
+                    "toolRunId": OTHER_TOOL_RUN_ID,
+                    "content": f"[Tool Run {OTHER_TOOL_RUN_ID}] tempo_get_trace {{}}\nCONTENT: "
                     + json.dumps(
                         {
                             "traceId": trace_id,
@@ -701,6 +717,55 @@ class AdapterTest(unittest.TestCase):
                         main()
                     configure.assert_not_called()
 
+    def test_benchmark_capture_gate_rejects_incomplete_evidence_and_failure(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from opencluster_bench.__main__ import verify_capture
+
+        with TemporaryDirectory() as directory:
+            job = Path(directory)
+            artifacts = job / "trial" / "agent" / "artifacts"
+            artifacts.mkdir(parents=True)
+            trial_result = {
+                "n_total_trials": 1,
+                "stats": {
+                    "n_completed_trials": 1,
+                    "n_errored_trials": 0,
+                    "n_cancelled_trials": 0,
+                    "n_running_trials": 0,
+                    "n_pending_trials": 0,
+                },
+            }
+            result_path = job / "result.json"
+            result_path.write_text(json.dumps(trial_result), encoding="utf-8")
+            (artifacts / "smoke.json").write_text(json.dumps({"passed": True}))
+            (artifacts / "tool-results.json").write_text(
+                json.dumps({"complete": False, "errors": ["ambiguous evidence"]})
+            )
+            with self.assertRaisesRegex(RuntimeError, "evidence capture is incomplete"):
+                verify_capture(job, smoke=True)
+            with self.assertRaisesRegex(RuntimeError, "evidence capture is incomplete"):
+                verify_capture(job, smoke=False)
+
+            (artifacts / "tool-results.json").write_text(json.dumps({"complete": True}))
+            (artifacts / "failure.json").write_text(json.dumps({"error": "capture failed"}))
+            with self.assertRaisesRegex(RuntimeError, "benchmark runtime failed"):
+                verify_capture(job, smoke=True)
+
+            (artifacts / "failure.json").unlink()
+            verify_capture(job, smoke=True)
+
+            trial_result["stats"]["n_errored_trials"] = 1
+            result_path.write_text(json.dumps(trial_result), encoding="utf-8")
+            for smoke in (True, False):
+                with self.assertRaisesRegex(RuntimeError, "one successful trial"):
+                    verify_capture(job, smoke=smoke)
+
+            result_path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "one successful trial"):
+                verify_capture(job, smoke=True)
+
     def test_no_grade_cli_does_not_require_a_judge_key(self):
         import subprocess
         import sys
@@ -730,7 +795,7 @@ class AdapterTest(unittest.TestCase):
 
     def test_exact_question_window_session_and_honest_public_trajectory(self):
         with application() as (api, requests):
-            api.bootstrap("bootstrap-secret", "temporary strong admin password")
+            api.bootstrap("temporary strong admin password")
             result = investigate(
                 api,
                 "What overall share returned 5xx?",
@@ -744,27 +809,33 @@ class AdapterTest(unittest.TestCase):
             [
                 {
                     "investigationId": "investigation-1",
-                    "ordinal": 1,
-                    "observationText": "[run 1] prometheus_query {}\nCONTENT: 0.02",
+                    "id": TOOL_RUN_ID,
+                    "observationText": (
+                        f"[Tool Run {TOOL_RUN_ID}] prometheus_query {{}}\nCONTENT: 0.02"
+                    ),
                 }
             ],
         )
+        bootstrap = next(r for r in requests if r[1].endswith("/bootstrap"))
+        self.assertNotIn("Authorization", bootstrap[2])
         reads = [r for r in requests if r[1].endswith("/observation")]
         self.assertEqual(len(reads), 1)
-        self.assertEqual(reads[0][1], "/api/v1/investigations/investigation-1/runs/1/observation")
-        self.assertEqual(reads[0][2]["Cookie"], "__Host-oc_session=session-secret")
+        self.assertEqual(reads[0][1], f"/api/v1/tool-runs/{TOOL_RUN_ID}/observation")
+        self.assertEqual(reads[0][2]["Cookie"], "__Host-OC-SESSIONID=session-secret")
         self.assertNotIn("observationText", result["runs"][0])
-        submitted = next(r for r in requests if r[1].endswith("/conversations"))
+        submitted = next(r for r in requests if r[0] == "POST" and r[1] == "/api/v1/investigations")
+        self.assertTrue(submitted[2]["Idempotency-Key"])
+        self.assertEqual(result["executionId"], "execution-1")
+        self.assertEqual(result["eventsUrl"], "/api/v1/investigations/investigation-1/events")
         self.assertEqual(
             submitted[3],
             {
-                "subject": "Observability benchmark",
-                "message": "What overall share returned 5xx?",
+                "question": "What overall share returned 5xx?",
                 "windowFrom": "2026-10-28T09:00:00Z",
                 "windowUntil": "2026-10-28T10:00:00Z",
             },
         )
-        self.assertEqual(submitted[2]["Cookie"], "__Host-oc_session=session-secret")
+        self.assertEqual(submitted[2]["Cookie"], "__Host-OC-SESSIONID=session-secret")
         self.assertEqual(submitted[2]["Origin"], api.base_url)
         exported = trajectory("What overall share returned 5xx?", result, "test/model")
         self.assertEqual(exported["final_metrics"]["total_prompt_tokens"], 120)
@@ -774,7 +845,8 @@ class AdapterTest(unittest.TestCase):
         self.assertNotIn("tool_calls", final)
         observation = exported["steps"][1]["observation"]["results"][0]["content"]
         self.assertIn("retained value=0.02", observation)
-        self.assertIn("not persisted", observation)
+        self.assertEqual(exported["steps"][1]["extra"]["toolRunId"], TOOL_RUN_ID)
+        self.assertFalse(exported["extra"]["fullToolResultsAvailable"])
         self.assertNotIn("session-secret", json.dumps(exported))
 
 

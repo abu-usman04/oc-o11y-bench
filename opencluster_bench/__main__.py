@@ -63,9 +63,41 @@ def instrumentation_hash():
     return digest.hexdigest()
 
 
-def build_binary(repo, commit):
+def verify_capture(job_dir, *, smoke):
+    result_path = job_dir / "result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {}
+    stats = result.get("stats", {})
+    if (
+        result.get("n_total_trials") != 1
+        or stats.get("n_completed_trials") != 1
+        or stats.get("n_errored_trials") != 0
+        or stats.get("n_cancelled_trials") != 0
+        or stats.get("n_running_trials") != 0
+        or stats.get("n_pending_trials") != 0
+    ):
+        raise RuntimeError("Harbor did not finish one successful trial; inspect the job artifacts")
+    artifacts = list(job_dir.glob("*/agent/artifacts"))
+    if len(artifacts) != 1:
+        raise RuntimeError("expected exactly one benchmark artifact directory")
+    artifact = artifacts[0]
+    if (artifact / "failure.json").exists():
+        raise RuntimeError("benchmark runtime failed; inspect the job artifacts")
+    capture_path = artifact / "tool-results.json"
+    capture = json.loads(capture_path.read_text(encoding="utf-8")) if capture_path.exists() else {}
+    if capture.get("complete") is not True:
+        raise RuntimeError("benchmark evidence capture is incomplete")
+    if smoke:
+        receipt = artifact / "smoke.json"
+        if not receipt.exists() or not json.loads(receipt.read_text(encoding="utf-8")).get(
+            "passed"
+        ):
+            raise RuntimeError("native Integration connectivity has not passed")
+
+
+def build_binaries(repo, commit):
     instrumentation = instrumentation_hash()
     binary = ROOT / ".work" / "bin" / commit / instrumentation / "controlplane"
+    migration = binary.with_name("migration")
     binary.parent.mkdir(parents=True, exist_ok=True)
     image = "oc-o11y-bench-controlplane:" + commit[:12] + "-" + instrumentation[:12]
     with tempfile.TemporaryFile(dir=ROOT / ".work") as archive:
@@ -94,9 +126,10 @@ def build_binary(repo, commit):
     container = subprocess.check_output(["docker", "create", image], text=True).strip()
     try:
         command(["docker", "cp", container + ":/out/controlplane", str(binary)])
+        command(["docker", "cp", container + ":/out/migration", str(migration)])
     finally:
         command(["docker", "rm", container])
-    return binary
+    return binary, migration
 
 
 def build_stack():
@@ -187,14 +220,16 @@ def main():
         )
     except (subprocess.SubprocessError, OSError) as error:
         raise RuntimeError("Docker is not ready; start a working Linux Docker daemon") from error
-    binary = build_binary(repo, commit)
+    binary, migration = build_binaries(repo, commit)
     binary_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
     gate_path = ROOT / ".work" / "connectivity.json"
     identity = {
         "controlplaneCommit": commit,
         "binarySHA256": binary_hash,
+        "migrationSHA256": hashlib.sha256(migration.read_bytes()).hexdigest(),
         "instrumentationSHA256": instrumentation_hash(),
         "benchmarkCommit": BENCH_COMMIT,
+        "adapterCommit": git_value(ROOT, "rev-parse", "HEAD"),
         "provider": provider,
         "model": name,
     }
@@ -217,6 +252,7 @@ def main():
         {
             "PYTHONUTF8": "1",
             "OC_BENCH_BINARY": binary.as_posix(),
+            "OC_BENCH_MIGRATION": migration.as_posix(),
             "OC_BENCH_RUNTIME": (ROOT / "opencluster_bench" / "runtime.py").as_posix(),
             "OC_BENCH_EVIDENCE": (ROOT / "opencluster_bench" / "evidence.py").as_posix(),
             "OC_BENCH_MODEL_KEY": model_file.as_posix(),
@@ -238,11 +274,13 @@ def main():
         "concurrentTrials": 1,
         "harborVersion": "0.24.0",
         "gradingEnabled": graded,
-        "adapterCommit": git_value(ROOT, "rev-parse", "HEAD"),
-        "readBudget": 30,
+        "measurementKind": "live-source-smoke"
+        if args.case == "smoke"
+        else ("live-scored" if graded else "live-ungraded"),
+        "investigationWindowHours": int(env["OC_BENCH_WINDOW_HOURS"]),
         "instrumentation": (
-            "benchmark-only cmd/oc-benchmark wraps the existing real Completer "
-            "and HTTP transport; Agent logic and provider policy unchanged"
+            "Benchmark recorder wraps the production AgentScope model and captures "
+            "bounded Tool results, per-call timing and usage, and source HTTP metadata."
         ),
         "omittedTaskMetadata": ["environment.mcp_servers"],
     }
@@ -285,12 +323,8 @@ def main():
         print("Readable results: " + str(report))
         if completed.returncode:
             raise RuntimeError("Harbor did not complete; inspect this job's artifacts")
+        verify_capture(job_dir, smoke=args.case == "smoke")
         if args.case == "smoke":
-            receipts = list(job_dir.glob("*/agent/artifacts/smoke.json"))
-            if len(receipts) != 1 or not json.loads(receipts[0].read_text(encoding="utf-8")).get(
-                "passed"
-            ):
-                raise RuntimeError("native Integration connectivity has not passed")
             gate_path.write_text(json.dumps({"identity": identity, "job": job_name}, indent=2))
             print("Live native Integration connectivity passed; this run was not scored.")
         elif graded:

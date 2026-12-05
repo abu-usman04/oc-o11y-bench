@@ -30,23 +30,45 @@ def _outcome(run):
 
 def _investigation(lines, question, result, artifacts, capture, audit_lines, public_file):
     runs = result.get("runs", [])
+    native = bool(result.get("eventsUrl"))
+    run_key = "id" if native else "ordinal"
+    observation_key = "toolRunId" if native else "ordinal"
     observations = {
-        entry["ordinal"]: entry
+        entry[observation_key]: entry
         for entry in capture.get("toolResults", [])
-        if entry["investigationId"] == result["id"]
+        if entry["investigationId"] == result["id"] and observation_key in entry
     }
+
+    def run_label(run_id):
+        return f"`{run_id}`" if native else f"#{run_id}"
+
+    def run_link(run_id):
+        return f"[{run_label(run_id)}](#run-{result['id']}-{run_id})"
+
+    def references(item):
+        ids = (
+            [ref["toolRunId"] for ref in item.get("evidenceRefs", [])]
+            if native
+            else item.get("runRefs", [])
+        )
+        return ", ".join(run_link(run_id) for run_id in ids)
+
+    def evidence_suffix(item):
+        refs = references(item)
+        return f" (Evidence references: {refs})" if refs else ""
+
     clipped = set()
     for run in runs:
-        ordinal = run["ordinal"]
+        run_id = run[run_key]
         if "modelClipped" in run:
             cut = run["modelClipped"]
         else:
-            content = observations.get(ordinal, {}).get("content", "")
+            content = observations.get(run_id, {}).get("content", "")
             cut = bool(re.search(r"\[cut at \d+ bytes\]$", content))
         if cut:
-            clipped.add(ordinal)
+            clipped.add(run_id)
     trace_details = {}
-    for ordinal, entry in observations.items():
+    for run_id, entry in observations.items():
         try:
             payload = json.loads(entry.get("content", "").partition("\nCONTENT: ")[2])
         except json.JSONDecodeError:
@@ -57,20 +79,20 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
         if root:
             trace_details[payload["traceId"]] = (
                 f"{root['operation']} - {root['durationNanos'] / 1e9:.3f} s "
-                f"(root service {root['service']}; Tool Run #{ordinal})"
+                f"(root service {root['service']}, Tool Run {run_link(run_id)})"
             )
     failed = sum(run["outcome"] != "succeeded" for run in runs)
     limited = sum(bool(run.get("truncated")) for run in runs)
-    seen: dict[str, int] = {}
-    duplicate_ordinals = []
+    seen: dict[str, str | int] = {}
+    repeated = []
     for run in runs:
         identity = json.dumps(
             [run.get("integrationId"), run["tool"], run.get("arguments", {})], sort_keys=True
         )
         if identity in seen:
-            duplicate_ordinals.append(f"#{run['ordinal']} repeats #{seen[identity]}")
+            repeated.append(f"{run_link(run[run_key])} repeats {run_link(seen[identity])}")
         else:
-            seen[identity] = run["ordinal"]
+            seen[identity] = run[run_key]
     usage = result.get("usage", {})
     elapsed = result.get("adapterElapsedSeconds")
     lines.extend(
@@ -93,21 +115,21 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
             f"**{result.get('conclusionStatus', 'unavailable')}**.",
             f"Tool attempts: **{len(runs)}**, including **{failed} failed/blocked** "
             f"and **{limited} limited**.",
-            "Read budget: **30** (unchanged); stopped by: **"
+            "Stopped by **"
             + result.get(
                 "stoppedBy",
                 "Agent conclusion" if result["status"] == "concluded" else "unavailable",
             )
             + "**.",
-            f"Tokens: {usage.get('inputTokens', 'unavailable')} input / "
+            f"Committed usage: {usage.get('inputTokens', 'unavailable')} input / "
             f"{usage.get('outputTokens', 'unavailable')} output.",
-            f"Agent elapsed: {elapsed:.1f} seconds."
+            f"Adapter observed the final result after {elapsed:.1f} seconds."
             if elapsed is not None
-            else "Agent elapsed: unavailable.",
-            "Exact repeated requests: " + ("; ".join(duplicate_ordinals) or "none") + ".",
+            else "Adapter elapsed time unavailable.",
+            "Repeated Tool arguments: " + (", ".join(repeated) or "none") + ".",
             "Model-observation clipping: "
             + (
-                ", ".join(f"#{n}" for n in sorted(clipped))
+                ", ".join(run_label(run_id) for run_id in sorted(clipped))
                 + ". These observations were cut by the Agent before provider submission; "
                 "capture preserves that exact bounded input."
                 if clipped
@@ -115,6 +137,11 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
             ),
         ]
     )
+    if (observed := result.get("publicNarrativeObservedSeconds")) is not None:
+        lines.append(
+            f"The adapter first observed the committed Conclusion after {observed:.1f} seconds "
+            "via polling. Investigation SSE does not carry incremental narrative text."
+        )
     if result.get("error"):
         lines.extend(["", "**Investigation failure:**", "", _block(result["error"])])
     lines.extend(["", "### Trace examples in the answer", ""])
@@ -138,21 +165,27 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
         lines.append("No trace example was stated or requested.")
     lines.extend(audit_lines)
     lines.extend(["", "### Findings and uncertainty", ""])
+    impact = result.get("impact") or {}
+    if impact.get("summary"):
+        lines.append(f"- **Impact**: {impact['summary']}{evidence_suffix(impact)}")
     for finding in result.get("findings") or []:
-        refs = ", ".join(f"[#{n}](#run-{result['id']}-{n})" for n in finding.get("runRefs", []))
+        refs = references(finding)
         lines.append(
             f"- **{finding.get('kind', 'observation')}**: {finding['statement']} "
-            f"({refs or 'no cited reads'})"
+            f"(Evidence references: {refs or 'none'})"
         )
     for limitation in result.get("limitations") or []:
-        lines.append("- **Limitation**: " + limitation["statement"])
+        lines.append(f"- **Limitation**: {limitation['statement']}{evidence_suffix(limitation)}")
     for hypothesis in result.get("hypotheses") or []:
         lines.append(
             f"- **Hypothesis ({hypothesis.get('status', 'unresolved')})**: "
-            f"{hypothesis['statement']}"
+            f"{hypothesis['statement']}{evidence_suffix(hypothesis)}"
         )
     for action in result.get("actions") or []:
-        lines.append(f"- **Next diagnostic step**: {action['title']}. {action['verification']}")
+        suffix = evidence_suffix(action)
+        lines.append(
+            f"- **Next diagnostic step**: {action['title']}. {action['verification']}{suffix}"
+        )
     lines.extend(
         [
             "",
@@ -163,10 +196,10 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
         ]
     )
     for run in runs:
-        n = run["ordinal"]
-        outcome = _outcome(run) + ("; model observation clipped" if n in clipped else "")
+        run_id = run[run_key]
+        outcome = _outcome(run) + (", model observation clipped" if run_id in clipped else "")
         lines.append(
-            f"| [#{n}](#run-{result['id']}-{n}) | {_cell(run['tool'])} | {outcome} | "
+            f"| {run_link(run_id)} | {_cell(run['tool'])} | {outcome} | "
             f"{_cell(run.get('purpose', ''))} |"
         )
     lines.extend(
@@ -176,6 +209,11 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
             "",
             f"Control-plane endpoint: `GET /api/v1/investigations/{result['id']}` "
             "supplies the public Conclusion and Tool Run records.",
+            (
+                "Retained observations come from `GET /api/v1/tool-runs/{UUID}/observation`."
+                if native
+                else "This archived result uses ordinal evidence references."
+            ),
             "`adapterElapsedSeconds` is added by this benchmark adapter. "
             "It is not backend telemetry.",
             "Integration configuration comes from `POST /api/v1/integrations/{id}/verify`.",
@@ -199,17 +237,21 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
         ]
     )
     for run in runs:
-        n = run["ordinal"]
-        observation = observations.get(n)
+        run_id = run[run_key]
+        observation = observations.get(run_id)
         lines.extend(
             [
                 "",
-                f'<a id="run-{result["id"]}-{n}"></a>',
-                f"### Tool Run {n}",
+                f'<a id="run-{result["id"]}-{run_id}"></a>',
+                f"### Tool Run {run_label(run_id)}",
                 "",
                 f"**{run['tool']}** — {run.get('purpose', '')}",
             ]
         )
+        if native:
+            lines.append(
+                f"Retained observation endpoint: `GET /api/v1/tool-runs/{run_id}/observation`."
+            )
         if "durationMs" in run:
             lines.append(
                 f"Execution: {run.get('startedAt')} to {run.get('finishedAt')}; "
@@ -278,7 +320,11 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
                 "Endpoint association: " + observation.get("requestStatus", "unavailable") + "."
             )
         content = observation.get("content", "")
-        if n in clipped:
+        if observation.get("retainedObservationStatus") == "distinct_failure":
+            lines.append(
+                "The retained failure and model-facing error share this UUID. Their text differs."
+            )
+        if run_id in clipped:
             lines.append(
                 "**Model observation clipped before provider submission.** "
                 "This is separate from source limits and recording completeness."
@@ -286,7 +332,7 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
         lines.extend(
             [
                 "",
-                "Actual observation submitted to the provider adapter:",
+                "Model-facing Tool result:",
                 "",
                 _block(content[:1800]),
             ]
@@ -383,6 +429,25 @@ def write_report(job_dir: Path, model: str, *, graded: bool, harness_exit_code: 
     for logs in sorted(job_dir.glob("*/agent")):
         artifacts = logs / "artifacts"
         capture = _read(artifacts / "tool-results.json", {})
+        calls = capture.get("modelCalls", [])
+        if calls:
+            available = [call["usage"] for call in calls if call.get("usage") is not None]
+            input_tokens = sum(u.get("total_input_tokens") or u["input_tokens"] for u in available)
+            output_tokens = sum(u["output_tokens"] for u in available)
+            lines.extend(
+                [
+                    "",
+                    f"Recorded {len(calls)} model calls, including any compaction "
+                    "or structured requests made during the trial.",
+                    f"Reported usage across {len(available)} calls was {input_tokens} input and "
+                    f"{output_tokens} output tokens. "
+                    f"Calls without usage: {len(calls) - len(available)}.",
+                    f"[Per-call first provider text, terminal timing and usage]"
+                    f"({(artifacts / 'tool-results.json').as_posix()}).",
+                    "Provider text timing measures the model stream. Public Chat and Investigation "
+                    "timings use their own API boundaries.",
+                ]
+            )
         if not capture.get("complete"):
             lines.extend(
                 [

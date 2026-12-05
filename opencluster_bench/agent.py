@@ -27,7 +27,8 @@ class OpenClusterAgent(BaseAgent):
     async def setup(self, environment: BaseEnvironment) -> None:
         result = await environment.exec(
             command=(
-                "cp /opt/opencluster/controlplane /app/controlplane && chmod 0755 /app/controlplane"
+                "cp /opt/opencluster/controlplane /opt/opencluster/migration /app/ && "
+                "chmod 0755 /app/controlplane /app/migration"
             )
         )
         if result.return_code != 0:

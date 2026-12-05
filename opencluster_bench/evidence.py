@@ -10,20 +10,14 @@ def _time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
-def _matches(request, observation, run, integration):
-    if run.get("error", "").startswith("not executed:"):
-        return False
-    if request["traceId"] != observation["traceId"]:
-        return False
+def _run_interval(run):
     try:
-        if (
-            not _time(observation["issuedAt"])
-            <= _time(request["startedAt"])
-            <= _time(observation["observedAt"])
-        ):
-            return False
-    except KeyError, ValueError:
-        return False
+        return _time(run["startedAt"]), _time(run["finishedAt"])
+    except KeyError, AttributeError, TypeError, ValueError:
+        return None
+
+
+def _matches_source(request, retained_text, run, integration):
     address = urlsplit(integration.get("configuration", {}).get("url", ""))
     if request["origin"] != address.scheme + "://" + address.netloc:
         return False
@@ -64,7 +58,7 @@ def _matches(request, observation, run, integration):
             return False
     elif tool == "prometheus_query" and arguments.get("mode") == "range":
         # The returned effective step includes source-bound clamping, even in a cut observation.
-        applied = re.search(r'(?<!\\)"stepSeconds"\s*:\s*(\d+)', observation["content"])
+        applied = re.search(r'(?<!\\)"stepSeconds"\s*:\s*(\d+)', retained_text)
         expected_step = int(applied[1]) if applied else arguments.get("step")
         if expected_step is not None:
             try:
@@ -91,7 +85,7 @@ def _matches(request, observation, run, integration):
     return True
 
 
-def collect_results(capture_path, log_path, results, integrations):
+def collect_results(capture_path, results, integrations, retained):
     errors = []
     records = []
     if not capture_path.exists():
@@ -106,91 +100,133 @@ def collect_results(capture_path, log_path, results, integrations):
                     errors.append(record["error"])
                 else:
                     records.append(record)
-            except json.JSONDecodeError, AttributeError:
+            except json.JSONDecodeError, AttributeError, KeyError:
                 errors.append("Capture contains an incomplete JSON record.")
-    trace_ids = {}
-    if log_path.exists():
-        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if entry.get("trace_id") and entry.get("investigation_id"):
-                trace_ids[entry["trace_id"]] = entry["investigation_id"]
-    runs = {
-        (result["id"], run["ordinal"]): run for result in results for run in result.get("runs", [])
-    }
-    installations = {value["id"]: value for value in integrations.values()}
-    requests = [record for record in records if record["kind"] == "request"]
-    observations: dict[tuple[str, int], dict] = {}
-    owners: dict[int, list] = {}
+
+    runs = {run["id"]: (result["id"], run) for result in results for run in result.get("runs", [])}
+    retained_by_id = {view["id"]: view for view in retained}
+    installations = {view["id"]: view for view in integrations.values()}
+    observations: dict[str, dict] = {}
+    model_calls = []
+    requests = []
     for record in records:
-        if record["kind"] != "observation":
+        match record.get("kind"):
+            case "request":
+                requests.append(record)
+            case "model_call":
+                model_calls.append(record)
+            case "observation":
+                run_id = record.get("toolRunId")
+                if run_id not in runs:
+                    errors.append(f"Captured Tool Run {run_id} is missing from the public results.")
+                    continue
+                investigation, run = runs[run_id]
+                if record.get("tool") != run["tool"]:
+                    errors.append(f"Captured Tool name disagrees with Tool Run {run_id}.")
+                    continue
+                existing = observations.get(run_id)
+                if existing:
+                    if any(existing[key] != record[key] for key in ("content", "isError")):
+                        errors.append(f"Conflicting model-facing results for Tool Run {run_id}.")
+                    continue
+                observations[run_id] = {**record, "investigationId": investigation, "requests": []}
+
+    intervals = {
+        run_id: interval
+        for run_id, (_, run) in runs.items()
+        if (interval := _run_interval(run)) is not None
+    }
+    candidates = {}
+    ambiguous_ids = set()
+    for index, request in enumerate(requests):
+        if request.get("parameterError"):
+            errors.append(request["parameterError"])
             continue
-        investigation = trace_ids.get(record["traceId"])
-        if not investigation:
-            errors.append(
-                "Captured trace has no structured-log link to an Investigation: "
-                + record["traceId"]
-            )
-            continue
-        header = re.match(r"^\[run (\d+)\] (\S+) ([^\n]+)", record["content"])
-        if not header:
-            errors.append("Observation has no native Tool Run header.")
-            continue
-        key = investigation, int(header[1])
-        run = runs.get(key)
         try:
-            arguments = json.loads(header[3]) or {}
-        except json.JSONDecodeError:
-            arguments = None
-        if not run or run["tool"] != header[2] or arguments != (run.get("arguments") or {}):
-            errors.append(f"Captured observation does not match the public Tool Run: {key}")
+            started_at = _time(request["startedAt"])
+        except KeyError, AttributeError, TypeError, ValueError:
+            errors.append("Source request has no valid start time.")
             continue
-        if key in observations:
-            if observations[key]["content"] != record["content"]:
-                errors.append(f"Conflicting observations for Tool Run {key}")
-            continue
-        indices = [
-            index
-            for index, request in enumerate(requests)
-            if _matches(request, record, run, installations.get(run.get("integrationId"), {}))
-        ]
-        observation = {
-            **record,
-            "investigationId": investigation,
-            "ordinal": run["ordinal"],
-            "requests": [requests[index] for index in indices],
-            "requestStatus": "matched"
-            if indices
-            else "No source request recorded (rejected or not executed before HTTP)",
+        matching_intervals = {
+            run_id: intervals[run_id]
+            for run_id, (_, run) in runs.items()
+            if run_id in intervals
+            and _matches_source(
+                request,
+                (retained_by_id.get(run_id) or {}).get("observationText") or "",
+                run,
+                installations.get(run.get("integrationId"), {}),
+            )
         }
-        observations[key] = observation
-        for index in indices:
-            owners.setdefault(index, []).append(key)
-        if not indices and run["outcome"] == "succeeded":
+        active = [
+            (start, end) for start, end in matching_intervals.values() if start <= started_at <= end
+        ]
+        # Indistinguishable concurrent runs cannot use arrival times as identity.
+        candidates[index] = [
+            run_id
+            for run_id, (start, end) in matching_intervals.items()
+            if any(
+                start <= active_end and active_start <= end for active_start, active_end in active
+            )
+        ]
+        if len(candidates[index]) > 1:
+            ambiguous_ids.update(candidates[index])
+            errors.append(f"Source request is ambiguous between Tool Runs {candidates[index]}.")
+
+    assigned = set()
+    for index, ids in candidates.items():
+        if len(ids) == 1 and ids[0] in observations and ids[0] not in ambiguous_ids:
+            observations[ids[0]]["requests"].append(requests[index])
+            assigned.add(index)
+
+    for run_id, (investigation, run) in runs.items():
+        observation = observations.get(run_id)
+        if observation is None:
+            errors.append(f"Model-facing result is missing for Tool Run {run_id}.")
+            continue
+        view = retained_by_id.get(run_id, {})
+        retained_text = view.get("observationText")
+        if view.get("investigationId") != investigation or retained_text is None:
+            retained_status = "unavailable"
+        elif run["outcome"] == "succeeded" and not observation["isError"]:
+            retained_status = "matched" if observation["content"] == retained_text else "mismatch"
+        elif (
+            run["outcome"] == "failed"
+            and observation["isError"]
+            and run.get("error")
+            and observation["content"] == f"{run['error']} (Tool Run {run_id})"
+            and retained_text.startswith(f"[Tool Run {run_id}] {run['tool']} ")
+            and retained_text.endswith(f"\nFAILED: {run['error']}\n")
+        ):
+            retained_status = "distinct_failure"
+        else:
+            retained_status = "mismatch"
+        observation["retainedObservationStatus"] = retained_status
+        if retained_status in ("mismatch", "unavailable"):
+            errors.append(f"Retained observation {retained_status} for Tool Run {run_id}.")
+        if run_id in ambiguous_ids:
+            observation["requestStatus"] = "ambiguous"
+        elif observation["requests"]:
+            observation["requestStatus"] = "matched"
+        elif run["outcome"] == "succeeded":
             observation["requestStatus"] = "unmatched"
-            errors.append(f"No unambiguous endpoint metadata for successful Tool Run {key}")
-    for index, matched in owners.items():
-        if len(matched) > 1:
-            errors.append(f"Endpoint metadata is ambiguous between Tool Runs {matched}")
-            for key in matched:
-                observations[key]["requests"].remove(requests[index])
-                observations[key]["requestStatus"] = "ambiguous"
-        if requests[index].get("parameterError"):
-            errors.append(requests[index]["parameterError"])
-    for key in runs.keys() - observations.keys():
-        errors.append(f"Actual observation is missing for Tool Run {key}")
+            errors.append(f"No unambiguous source request for successful Tool Run {run_id}.")
+        else:
+            observation["requestStatus"] = "No matching source request was captured"
+
     return {
         "complete": not errors,
         "errors": errors,
         "provenance": (
-            "Bounded Tool observations as submitted to the real provider adapter; "
-            "HTTP read metadata from the benchmark recorder. "
-            "No private model reasoning or headers."
+            "Bounded model-facing Tool results reconciled with retained observations "
+            "by Tool Run UUID. "
+            "Source candidates use Integration and parameters. Overlapping indistinguishable "
+            "Tool Runs are ambiguous. "
+            "Model call timings and available usage cover all observed calls."
         ),
-        "toolResults": list(observations.values()),
+        "toolResults": [observations[run_id] for run_id in runs if run_id in observations],
         "unmatchedRequests": [
-            request for index, request in enumerate(requests) if index not in owners
+            request for index, request in enumerate(requests) if index not in assigned
         ],
+        "modelCalls": sorted(model_calls, key=lambda call: call["startedAt"]),
     }

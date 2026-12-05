@@ -727,6 +727,18 @@ class AdapterTest(unittest.TestCase):
             job = Path(directory)
             artifacts = job / "trial" / "agent" / "artifacts"
             artifacts.mkdir(parents=True)
+            trial_result = {
+                "n_total_trials": 1,
+                "stats": {
+                    "n_completed_trials": 1,
+                    "n_errored_trials": 0,
+                    "n_cancelled_trials": 0,
+                    "n_running_trials": 0,
+                    "n_pending_trials": 0,
+                },
+            }
+            result_path = job / "result.json"
+            result_path.write_text(json.dumps(trial_result), encoding="utf-8")
             (artifacts / "smoke.json").write_text(json.dumps({"passed": True}))
             (artifacts / "tool-results.json").write_text(
                 json.dumps({"complete": False, "errors": ["ambiguous evidence"]})
@@ -743,6 +755,16 @@ class AdapterTest(unittest.TestCase):
 
             (artifacts / "failure.json").unlink()
             verify_capture(job, smoke=True)
+
+            trial_result["stats"]["n_errored_trials"] = 1
+            result_path.write_text(json.dumps(trial_result), encoding="utf-8")
+            for smoke in (True, False):
+                with self.assertRaisesRegex(RuntimeError, "one successful trial"):
+                    verify_capture(job, smoke=smoke)
+
+            result_path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "one successful trial"):
+                verify_capture(job, smoke=True)
 
     def test_no_grade_cli_does_not_require_a_judge_key(self):
         import subprocess

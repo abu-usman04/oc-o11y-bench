@@ -371,7 +371,6 @@ def main():
                 "OC_AI_API_KEY_FILE": "/run/opencluster/model-key",
                 "OC_AI_PROVIDER": os.environ["OC_BENCH_PROVIDER"],
                 "OC_AI_MODEL": os.environ["OC_BENCH_MODEL"],
-                "OC_INVESTIGATION_WORKERS": "1",
                 "OC_LOG_LEVEL": "debug",
                 "OC_BENCH_CAPTURE_FILE": str(private / "capture.jsonl"),
             }

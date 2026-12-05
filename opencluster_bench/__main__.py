@@ -64,6 +64,18 @@ def instrumentation_hash():
 
 
 def verify_capture(job_dir, *, smoke):
+    result_path = job_dir / "result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {}
+    stats = result.get("stats", {})
+    if (
+        result.get("n_total_trials") != 1
+        or stats.get("n_completed_trials") != 1
+        or stats.get("n_errored_trials") != 0
+        or stats.get("n_cancelled_trials") != 0
+        or stats.get("n_running_trials") != 0
+        or stats.get("n_pending_trials") != 0
+    ):
+        raise RuntimeError("Harbor did not finish one successful trial; inspect the job artifacts")
     artifacts = list(job_dir.glob("*/agent/artifacts"))
     if len(artifacts) != 1:
         raise RuntimeError("expected exactly one benchmark artifact directory")
@@ -265,7 +277,6 @@ def main():
         "measurementKind": "live-source-smoke"
         if args.case == "smoke"
         else ("live-scored" if graded else "live-ungraded"),
-        "investigationWorkers": 1,
         "investigationWindowHours": int(env["OC_BENCH_WINDOW_HOURS"]),
         "instrumentation": (
             "Benchmark recorder wraps the production AgentScope model and captures "

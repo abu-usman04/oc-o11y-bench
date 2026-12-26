@@ -646,17 +646,19 @@ class AdapterTest(unittest.TestCase):
                 {
                     "investigationId": "investigation-1",
                     "toolRunId": OTHER_TOOL_RUN_ID,
-                    "content": f"[Tool Run {OTHER_TOOL_RUN_ID}] tempo_get_trace {{}}\nCONTENT: "
-                    + json.dumps(
+                    "content": json.dumps(
                         {
-                            "traceId": trace_id,
-                            "spans": [
-                                {
-                                    "service": "webapp",
-                                    "operation": "GET /api/products",
-                                    "durationNanos": 15220816638,
-                                }
-                            ],
+                            "toolRunId": OTHER_TOOL_RUN_ID,
+                            "content": {
+                                "traceId": trace_id,
+                                "spans": [
+                                    {
+                                        "service": "webapp",
+                                        "operation": "GET /api/products",
+                                        "durationNanos": 15220816638,
+                                    }
+                                ],
+                            },
                         }
                     ),
                     "requests": [],

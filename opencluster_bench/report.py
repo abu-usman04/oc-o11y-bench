@@ -70,7 +70,14 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
     trace_details = {}
     for run_id, entry in observations.items():
         try:
-            payload = json.loads(entry.get("content", "").partition("\nCONTENT: ")[2])
+            text = entry.get("content", "")
+            if text.startswith("{"):
+                observation = json.loads(text)
+                if observation.get("toolRunId") != run_id:
+                    continue
+                payload = observation.get("content")
+            else:
+                payload = json.loads(text.partition("\nCONTENT: ")[2])
         except json.JSONDecodeError:
             continue
         if not isinstance(payload, dict) or not payload.get("traceId"):

@@ -97,6 +97,14 @@ def _subset(value, original):
             )
             for item in value
         )
+    if isinstance(value, str) and value != original:
+        head, marker, tail = value.partition("… [omitted] …")
+        return (
+            bool(marker)
+            and len(head) + len(tail) < len(original)
+            and original.startswith(head)
+            and original.endswith(tail)
+        )
     if isinstance(value, dict):
         return all(key in original and _subset(item, original[key]) for key, item in value.items())
     return value == original
@@ -114,18 +122,15 @@ def _verified_projection(run, content, retained):
     if model.pop("modelClipped", False) is not True:
         return False
     original.pop("modelClipped", None)
-    data, full = model.pop("content", None), original.pop("content", None)
+    missing = object()
+    data, full = model.pop("content", missing), original.pop("content", missing)
     for key in ("summary", "sources", "error"):
         if key not in model:
             original.pop(key, None)
     return (
         model.get("toolRunId") == run["id"]
         and model == original
-        and (
-            data is None
-            or _subset(data, full)
-            or (isinstance(data, str) and isinstance(full, str) and full.startswith(data))
-        )
+        and (data is missing or _subset(data, full))
     )
 
 

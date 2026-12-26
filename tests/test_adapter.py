@@ -429,6 +429,22 @@ class AdapterTest(unittest.TestCase):
             self.assertTrue(step["observation"]["results"][0]["extra"]["is_error"])
             self.assertTrue(exported["extra"]["fullToolResultsAvailable"])
 
+    def test_text_projection_keeps_both_ends_and_distinguishes_null(self):
+        from opencluster_bench.evidence import _verified_projection
+
+        run = {"modelClipped": True, "id": TOOL_RUN_ID}
+        source = {"toolRunId": TOOL_RUN_ID, "content": {"text": "head private tail"}}
+        projected = {"toolRunId": TOOL_RUN_ID, "modelClipped": True}
+        for content, expected in [
+            ({"text": "head… [omitted] …tail"}, True),
+            ({"text": "head… [omitted] …invented"}, False),
+            ({"text": "head"}, False),
+            (None, False),
+        ]:
+            result = json.dumps({**projected, "content": content})
+            self.assertEqual(_verified_projection(run, result, json.dumps(source)), expected)
+        self.assertTrue(_verified_projection(run, json.dumps(projected), json.dumps(source)))
+
     def test_native_observations_distinguish_verified_projection_from_changed_data(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

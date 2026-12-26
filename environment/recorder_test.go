@@ -150,7 +150,7 @@ func TestRecorderUsesProductionModelAndRetainsScopedToolResults(t *testing.T) {
 
 	var output bytes.Buffer
 	capture := newRecorder(&output, []string{wire.URL}, secret)
-	native, err := agent.NewChatModel(config.Config{
+	native, err := agent.NewChatModel(t.Context(), config.Config{
 		ModelProvider: "openrouter",
 		ModelName:     "z-ai/glm-5.1",
 		ModelAPIKey:   secret,
@@ -250,4 +250,13 @@ func (*streamFixture) CountTokens([]*message.Msg, []model.ToolSchema) int { retu
 func (*streamFixture) ContextSize() int                                   { return 2345 }
 func (*streamFixture) DisableThinkingOptions() []model.CallOption {
 	return []model.CallOption{model.WithThinkingDisabled()}
+}
+
+func TestNativeJSONObservationCarriesRunIdentity(t *testing.T) {
+	const id = "6c13cac9-6ca6-4dde-bc54-c8a22186d591"
+	for _, state := range []message.ToolResultState{message.ToolResultSuccess, message.ToolResultError} {
+		if got := toolRunID(`{"toolRunId":"`+id+`","summary":"proof"}`, state); got != id {
+			t.Errorf("missing native id for %v", state)
+		}
+	}
 }

@@ -429,6 +429,53 @@ class AdapterTest(unittest.TestCase):
             self.assertTrue(step["observation"]["results"][0]["extra"]["is_error"])
             self.assertTrue(exported["extra"]["fullToolResultsAvailable"])
 
+    def test_native_observations_distinguish_verified_projection_from_changed_data(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from opencluster_bench.evidence import collect_results
+
+        run = {
+            "id": TOOL_RUN_ID,
+            "tool": "prometheus_query",
+            "outcome": "succeeded",
+            "modelClipped": True,
+        }
+        result = {"id": "incident", "runs": [run]}
+        original = {"toolRunId": TOOL_RUN_ID, "content": {"series": [1, 2, 3]}}
+        view = {
+            "id": TOOL_RUN_ID,
+            "investigationId": "incident",
+            "observationText": json.dumps(original),
+        }
+        record = {
+            "kind": "observation",
+            "toolRunId": TOOL_RUN_ID,
+            "tool": run["tool"],
+            "isError": False,
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.jsonl"
+            for series, status in [
+                ([1, 3], "projected"),
+                ([3, 1], "mismatch"),
+                ([1, 9], "mismatch"),
+            ]:
+                projected = {**original, "modelClipped": True, "content": {"series": series}}
+                record["content"] = json.dumps(projected)
+                path.write_text(json.dumps(record), encoding="utf-8")
+                data = collect_results(path, [result], {}, [view])
+                self.assertEqual(data["toolResults"][0]["retainedObservationStatus"], status)
+                self.assertFalse(data["complete"])  # No matching source request.
+            run.update(outcome="failed", error="unavailable")
+            record.update(
+                isError=True, content=json.dumps({"toolRunId": TOOL_RUN_ID, "error": "unavailable"})
+            )
+            view["observationText"] = record["content"]
+            path.write_text(json.dumps(record), encoding="utf-8")
+            data = collect_results(path, [result], {}, [view])
+            self.assertTrue(data["complete"], data["errors"])
+
     def test_concurrent_identical_requests_are_reported_as_ambiguous(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

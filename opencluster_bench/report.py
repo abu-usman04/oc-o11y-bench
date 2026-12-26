@@ -320,6 +320,8 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
                 "Endpoint association: " + observation.get("requestStatus", "unavailable") + "."
             )
         content = observation.get("content", "")
+        if observation.get("retainedObservationStatus") == "projected":
+            lines.append("Model input was reduced. Score only evidence present in this projection.")
         if observation.get("retainedObservationStatus") == "distinct_failure":
             lines.append(
                 "The retained failure and model-facing error share this UUID. Their text differs."

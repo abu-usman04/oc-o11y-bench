@@ -26,7 +26,8 @@ import (
 	"github.com/open-cluster/oc-control-plane/internal/config"
 )
 
-const maxRecordBytes = 128 * 1024
+// The aggregate capture budget also bounds individual encoded observations.
+const maxRecordBytes = maxCaptureBytes
 const maxCaptureBytes = 8 * 1024 * 1024
 
 type recorder struct {
@@ -274,6 +275,15 @@ func (r *recorder) recordToolResults(history []*message.Msg) {
 }
 
 func toolRunID(text string, state message.ToolResultState) string {
+	if state != message.ToolResultSuccess && state != message.ToolResultError {
+		return ""
+	}
+	var observation struct {
+		ID uuid.UUID `json:"toolRunId"`
+	}
+	if json.Unmarshal([]byte(text), &observation) == nil && observation.ID != uuid.Nil {
+		return observation.ID.String()
+	}
 	var id string
 	switch state {
 	case message.ToolResultSuccess:
@@ -400,7 +410,7 @@ func start() error {
 		os.Getenv("LOKI_URL"),
 		os.Getenv("TEMPO_URL"),
 	}, cfg.ModelAPIKey)
-	capture.next, err = agent.NewChatModel(cfg, "", 0)
+	capture.next, err = agent.NewChatModel(ctx, cfg, "", 0)
 	if err != nil {
 		return err
 	}

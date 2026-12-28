@@ -28,7 +28,9 @@ def _outcome(run):
     return "succeeded, limited" if run.get("truncated") else "succeeded"
 
 
-def _investigation(lines, question, result, artifacts, capture, audit_lines, public_file):
+def _investigation(
+    lines, question, result, artifacts, capture, retention_clipped, audit_lines, public_file
+):
     runs = result.get("runs", [])
     native = bool(result.get("eventsUrl"))
     run_key = "id" if native else "ordinal"
@@ -204,7 +206,11 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
     )
     for run in runs:
         run_id = run[run_key]
-        outcome = _outcome(run) + (", model observation clipped" if run_id in clipped else "")
+        outcome = _outcome(run)
+        if run_id in retention_clipped:
+            outcome += ", retained observation shortened"
+        if run_id in clipped:
+            outcome += ", model observation clipped"
         lines.append(
             f"| {run_link(run_id)} | {_cell(run['tool'])} | {outcome} | "
             f"{_cell(run.get('purpose', ''))} |"
@@ -438,6 +444,14 @@ def write_report(job_dir: Path, model: str, *, graded: bool, harness_exit_code: 
     for logs in sorted(job_dir.glob("*/agent")):
         artifacts = logs / "artifacts"
         capture = _read(artifacts / "tool-results.json", {})
+        retention_clipped = set()
+        for view in _read(artifacts / "retained-observations.json", []):
+            try:
+                envelope = json.loads(view.get("observationText") or "null")
+            except ValueError:
+                continue
+            if isinstance(envelope, dict) and envelope.get("retentionClipped") is True:
+                retention_clipped.add(view["id"])
         calls = capture.get("modelCalls", [])
         if calls:
             available = [call["usage"] for call in calls if call.get("usage") is not None]
@@ -481,6 +495,7 @@ def write_report(job_dir: Path, model: str, *, graded: bool, harness_exit_code: 
                 entry["result"],
                 artifacts.relative_to(job_dir),
                 capture,
+                retention_clipped,
                 audit_lines,
                 "smoke.json" if smoke else "investigation.json",
             )

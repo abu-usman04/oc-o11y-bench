@@ -672,6 +672,16 @@ class AdapterTest(unittest.TestCase):
             (logs / "instruction.txt").write_text("Include a trace id if possible.")
             write_artifact(logs, "investigation.json", result)
             write_artifact(logs, "tool-results.json", capture)
+            write_artifact(
+                logs,
+                "retained-observations.json",
+                [
+                    {
+                        "id": OTHER_TOOL_RUN_ID,
+                        "observationText": json.dumps({"retentionClipped": True}),
+                    }
+                ],
+            )
             (job / "local-grading").mkdir()
             (job / "local-grading/grading_details.json").write_text(
                 json.dumps(
@@ -694,6 +704,7 @@ class AdapterTest(unittest.TestCase):
         self.assertIn("GET /api/products", examples)
         self.assertIn(trace_id, examples)
         self.assertIn("model observation clipped", report)
+        self.assertIn("retained observation shortened", report)
         self.assertIn("durationMs", report)
         self.assertNotIn("Public execution timestamps are rounded", report)
         self.assertNotIn("Evidence capture incomplete", report)

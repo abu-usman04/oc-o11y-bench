@@ -12,7 +12,7 @@ anthropic_api_key = ""
 
 [run]
 controlplane_repo = "../oc-control-plane"
-# Baseline before separate model projection. Pin the candidate commit for comparisons.
-controlplane_commit = "97ff5655d18b50bb99de4908fba05d71103bcce9"
+# Pin both baseline and candidate revisions when comparing incident evaluations.
+controlplane_commit = "b47311503b2caf192a2f6c5d47ab68c816afdf45"
 # Empty picks a UTC time just before this run. Keep recorded timestamps for reproduction.
 scenario_time = ""

@@ -85,6 +85,55 @@ def _matches_source(request, retained_text, run, integration):
     return True
 
 
+def _subset(value, original):
+    if type(value) is not type(original):
+        return False
+    if isinstance(value, list):
+        remaining = iter(original)
+        return all(
+            any(
+                json.dumps(item, sort_keys=True) == json.dumps(source, sort_keys=True)
+                for source in remaining
+            )
+            for item in value
+        )
+    if isinstance(value, str) and value != original:
+        head, marker, tail = value.partition("… [omitted] …")
+        return (
+            bool(marker)
+            and len(head) + len(tail) < len(original)
+            and original.startswith(head)
+            and original.endswith(tail)
+        )
+    if isinstance(value, dict):
+        return all(key in original and _subset(item, original[key]) for key, item in value.items())
+    return value == original
+
+
+def _verified_projection(run, content, retained):
+    if not run.get("modelClipped"):
+        return False
+    try:
+        model, original = json.loads(content), json.loads(retained)
+    except ValueError, TypeError:
+        return False
+    if not isinstance(model, dict) or not isinstance(original, dict):
+        return False
+    if model.pop("modelClipped", False) is not True:
+        return False
+    original.pop("modelClipped", None)
+    missing = object()
+    data, full = model.pop("content", missing), original.pop("content", missing)
+    for key in ("summary", "sources", "error"):
+        if key not in model:
+            original.pop(key, None)
+    return (
+        model.get("toolRunId") == run["id"]
+        and model == original
+        and (data is missing or _subset(data, full))
+    )
+
+
 def collect_results(capture_path, results, integrations, retained):
     errors = []
     records = []
@@ -189,7 +238,19 @@ def collect_results(capture_path, results, integrations, retained):
         if view.get("investigationId") != investigation or retained_text is None:
             retained_status = "unavailable"
         elif run["outcome"] == "succeeded" and not observation["isError"]:
-            retained_status = "matched" if observation["content"] == retained_text else "mismatch"
+            if observation["content"] == retained_text:
+                retained_status = "matched"
+            elif _verified_projection(run, observation["content"], retained_text):
+                retained_status = "projected"
+            else:
+                retained_status = "mismatch"
+        elif (
+            run["outcome"] == "failed"
+            and observation["isError"]
+            and observation["content"] == retained_text
+            and retained_text.startswith("{")
+        ):
+            retained_status = "matched"
         elif (
             run["outcome"] == "failed"
             and observation["isError"]

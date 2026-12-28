@@ -28,7 +28,9 @@ def _outcome(run):
     return "succeeded, limited" if run.get("truncated") else "succeeded"
 
 
-def _investigation(lines, question, result, artifacts, capture, audit_lines, public_file):
+def _investigation(
+    lines, question, result, artifacts, capture, retention_clipped, audit_lines, public_file
+):
     runs = result.get("runs", [])
     native = bool(result.get("eventsUrl"))
     run_key = "id" if native else "ordinal"
@@ -70,7 +72,14 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
     trace_details = {}
     for run_id, entry in observations.items():
         try:
-            payload = json.loads(entry.get("content", "").partition("\nCONTENT: ")[2])
+            text = entry.get("content", "")
+            if text.startswith("{"):
+                observation = json.loads(text)
+                if observation.get("toolRunId") != run_id:
+                    continue
+                payload = observation.get("content")
+            else:
+                payload = json.loads(text.partition("\nCONTENT: ")[2])
         except json.JSONDecodeError:
             continue
         if not isinstance(payload, dict) or not payload.get("traceId"):
@@ -197,7 +206,11 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
     )
     for run in runs:
         run_id = run[run_key]
-        outcome = _outcome(run) + (", model observation clipped" if run_id in clipped else "")
+        outcome = _outcome(run)
+        if run_id in retention_clipped:
+            outcome += ", retained observation shortened"
+        if run_id in clipped:
+            outcome += ", model observation clipped"
         lines.append(
             f"| {run_link(run_id)} | {_cell(run['tool'])} | {outcome} | "
             f"{_cell(run.get('purpose', ''))} |"
@@ -320,6 +333,8 @@ def _investigation(lines, question, result, artifacts, capture, audit_lines, pub
                 "Endpoint association: " + observation.get("requestStatus", "unavailable") + "."
             )
         content = observation.get("content", "")
+        if observation.get("retainedObservationStatus") == "projected":
+            lines.append("Model input was reduced. Score only evidence present in this projection.")
         if observation.get("retainedObservationStatus") == "distinct_failure":
             lines.append(
                 "The retained failure and model-facing error share this UUID. Their text differs."
@@ -429,6 +444,14 @@ def write_report(job_dir: Path, model: str, *, graded: bool, harness_exit_code: 
     for logs in sorted(job_dir.glob("*/agent")):
         artifacts = logs / "artifacts"
         capture = _read(artifacts / "tool-results.json", {})
+        retention_clipped = set()
+        for view in _read(artifacts / "retained-observations.json", []):
+            try:
+                envelope = json.loads(view.get("observationText") or "null")
+            except ValueError:
+                continue
+            if isinstance(envelope, dict) and envelope.get("retentionClipped") is True:
+                retention_clipped.add(view["id"])
         calls = capture.get("modelCalls", [])
         if calls:
             available = [call["usage"] for call in calls if call.get("usage") is not None]
@@ -472,6 +495,7 @@ def write_report(job_dir: Path, model: str, *, graded: bool, harness_exit_code: 
                 entry["result"],
                 artifacts.relative_to(job_dir),
                 capture,
+                retention_clipped,
                 audit_lines,
                 "smoke.json" if smoke else "investigation.json",
             )
